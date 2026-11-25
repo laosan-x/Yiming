@@ -7,6 +7,10 @@
 // 发布版不弹控制台窗口；debug 版保留 stdout，方便看 eprintln 诊断
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// 中文环境的 MSVC link.exe 把「正在创建库/对象」进度信息打到 stdout，
+// rustc 将其作为 linker_messages 警告展示——本地化噪音而非构建问题（见 build.rs）
+#![allow(linker_messages)]
+
 mod app;
 mod core;
 mod message;

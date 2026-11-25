@@ -1,3 +1,8 @@
+// 中文环境的 MSVC link.exe 会把「正在创建库/对象」等进度信息打到 stdout，
+// rustc（1.73+）将这些输出作为 linker_messages 警告展示。这是本地化噪音，
+// 不是构建问题——按 crate 关闭（src/main.rs 同样处理）。
+#![allow(linker_messages)]
+
 use std::env;
 
 fn main() {
