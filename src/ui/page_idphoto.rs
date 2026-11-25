@@ -1222,6 +1222,41 @@ fn save_bytes_task(name: String, bytes: Vec<u8>) -> Task<Message> {
 /// 批量导出流水线：后台线程逐张 读图 → 抠图 → 构图合成 → 编码 → 写盘，
 /// 进度经 Task::stream 保序回传（与自更新下载任务同一套模式）。
 #[allow(clippy::too_many_arguments)]
+/// 批量导出期间的系统休眠抑制（RAII，仅 Windows）。
+///
+/// 批量是重 IO + 推理的长任务，动辄几分钟到几十分钟——期间系统判定
+/// 「用户无操作」进入睡眠会直接打断导出（状态机停在半路，用户回来发现
+/// 只导了一半）。在批量线程上调用 `SetThreadExecutionState(ES_CONTINUOUS
+/// | ES_SYSTEM_REQUIRED)` 让系统不睡眠；线程结束（含 panic）由 Drop 恢复。
+/// 注：只挡系统睡眠，不挡屏幕关闭（不加 ES_DISPLAY_REQUIRED，省电且不
+/// 妨碍用户看别的东西）。
+#[cfg(windows)]
+struct KeepAwakeGuard;
+
+#[cfg(windows)]
+impl KeepAwakeGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        KeepAwakeGuard
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KeepAwakeGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS); // 单独调用即清除此前设置
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // 参数面 = 批量导出操作的完整输入空间；收敛为 params 结构体归入模块拆分任务
 fn batch_export_task(
     jobs: Vec<(usize, std::path::PathBuf)>,
     model_info: Option<crate::core::nn::NnModelInfo>,
@@ -1254,6 +1289,9 @@ fn batch_export_task(
         use iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BatchExportEvent>();
         let handle = std::thread::spawn(move || {
+            // 批量期间抑制系统睡眠；Drop 保证任何退出路径都恢复原设置
+            #[cfg(windows)]
+            let _keep_awake = KeepAwakeGuard::new();
             let mut ok = 0usize;
             let mut fail = 0usize;
             for (idx, path) in jobs {

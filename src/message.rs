@@ -263,6 +263,9 @@ pub enum WorkMessage {
     /// 会推进世代，迟到的旧结果（含 Err）必须整包丢弃，否则 A 图的结果、
     /// 蒙版与显示句柄会覆盖到 B 图上，且 `busy` 会被误复位。
     MaskDone(u64, Result<Box<MaskPayload>, String>),
+    /// busy 看门狗到期（见 `recompute` 的注释）：携带发起时的世代序号，
+    /// 仅当仍是本轮请求且 busy 未解除时强制解锁，防推理卡死永久锁 UI。
+    BusyWatchdog(u64),
     /// 画笔 / 橡皮擦松手（或撤销 / 重置蒙版）后，后台线程把「蒙版 → 结果图」的合成回传。
     ///
     /// 与 `MaskDone` 走同一条后台线程链路，但只改蒙版、不跑模型推理。

@@ -435,6 +435,22 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                 crate::app::schedule_session_sweep(),
             ]);
         }
+        WorkMessage::BusyWatchdog(seq) => {
+            // 看门狗到期。仅当「仍是本轮请求且 busy 未解除」时才强制解锁：
+            // - 若推理已正常完成，busy=false 且世代已推进，这里是空操作；
+            // - 若用户发起了新一轮重算，recompute_seq 已推进，同样空操作；
+            // - 若后台线程真的卡死（ORT run 无法中断的驱动级故障），解锁
+            //   UI 让用户可以重试 / 换 CPU 模型 / 换图——迟到的结果会被
+            //   MaskDone 的世代校验整包丢弃，不会串号。
+            if app.work.busy && app.work.recompute_seq == seq {
+                app.work.busy = false;
+                crate::log_error!(
+                    "[watchdog] 推理 {BUSY_WATCHDOG_SECS}s 无响应，强制解锁（seq={seq}）——模型或驱动可能卡死"
+                );
+                app.toast(tr("推理长时间无响应，已解除等待；可重试或切换 CPU 模型"));
+            }
+            return Task::none();
+        }
         WorkMessage::RecomputeNow(seq) => {
             // G4：只放行最后一次防抖请求。拖动滑块会排出多个定时器，
             // 旧定时器到期时必须直接丢弃，否则每个都会进 spawn_blocking
@@ -1402,6 +1418,10 @@ fn request_recompute(app: &mut App) -> Task<Message> {
 /// 路由规则：`config.model` 为 `nn:<文件名>` 时走 ONNX 神经网络推理，
 /// 否则走 SmartMatte 色键算法 —— 两条路径产出同一形状的 MaskPayload，
 /// 画笔 / 撤销 / 导出等下游完全复用。
+/// busy 看门狗阈值：超过即视为推理卡死（正常推理大模型也在数十秒内完成；
+/// 该值取「略大于最慢的正常路径」）。ORT run 无法中途取消，只能事后解锁。
+const BUSY_WATCHDOG_SECS: u64 = 60;
+
 fn recompute(app: &mut App) -> Task<Message> {
     // 统一防重入：Q 快捷键 / 换模型 / 按钮在上一轮推理未结束时不得再起一轮。
     // 推理闸门本就会让第二轮排队数十秒，且两轮结果会互相覆盖；RecomputeNow
@@ -1427,7 +1447,7 @@ fn recompute(app: &mut App) -> Task<Message> {
     let nn_info = nn_info_for(app, &model_id);
     let last_bg = app.work.last_bg;
     let fields = app.work.fields.clone();
-    blocking_task(
+    let matte = blocking_task(
         move || {
             let job_t0 = std::time::Instant::now();
             if *cancel_rx.borrow() > seq {
@@ -1520,7 +1540,19 @@ fn recompute(app: &mut App) -> Task<Message> {
                 },
             ))
         },
-    )
+    );
+
+    // busy 看门狗：ORT run 无法中断，驱动级卡死会让 busy 永久锁住整个
+    // 工作台（转圈 + 全部按钮禁用）。60s 后强制解锁 UI——后台线程若最终
+    // 返回，MaskDone 的世代校验会丢弃迟到帧；若真死了，用户可重试或
+    // 换 CPU 模型。两种情况都不会串号。
+    let watchdog = Task::perform(
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(BUSY_WATCHDOG_SECS)).await
+        },
+        move |_| Message::Work(WorkMessage::BusyWatchdog(seq)),
+    );
+    Task::batch([matte, watchdog])
 }
 
 /// image 0.25 的 ImageBuffer 没有 as_raw_mut，这里取走缓冲再装回

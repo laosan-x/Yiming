@@ -13,6 +13,11 @@ use crate::core::hotkey::KeymapOverrides;
 use crate::core::updater::UpdatePrefs;
 use serde::{Deserialize, Serialize};
 
+/// 当前配置 schema 版本。字段语义变更（改名 / 单位 / 枚举含义）时 +1，
+/// 并在 [`Config::migrate`] 补一段 旧版→新版 的转换。
+/// 旧配置文件没有该字段 → 反序列化为 0 → 依次走完迁移链。
+pub const SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrushProps {
     pub size: i32,
@@ -109,6 +114,9 @@ pub struct RecentEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// 配置 schema 版本（迁移标记，见 [`SCHEMA_VERSION`]）
+    #[serde(default)]
+    pub schema_version: u32,
     pub nav_collapsed: bool,
     pub model: String,
     pub auto: bool,
@@ -200,6 +208,7 @@ fn default_dnd_end() -> String {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: SCHEMA_VERSION,
             nav_collapsed: false,
             model: "local-smart".to_string(),
             auto: true,
@@ -244,11 +253,21 @@ fn config_path() -> Option<std::path::PathBuf> {
     Some(dir.join("config.json"))
 }
 
-/// 原子写：先写同目录 `.json.tmp`，再 rename 覆盖目标。
+/// 原子写：先写同目录 `.json.tmp`（含 fsync），再 rename 覆盖目标。
 /// 同目录保证 rename 不跨卷；失败时清掉临时文件，目标保持原样。
+///
+/// 掉电安全：rename 前**必须**先对临时文件 `sync_all`。NTFS 的元数据
+/// 缓存可能先于数据块落盘——不 fsync 的话，掉电后可能留下「rename 已
+/// 完成、内容却为空」的 config.json，这比半写更糟（半写至少能被解析
+/// 失败分支隔离，空文件则直接丢光用户配置）。
 fn atomic_write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?; // 数据落盘后再 rename（见函数注释的掉电分析）
+    } // 显式作用域关闭句柄——Windows 下 rename 要求源文件未被占用
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -260,11 +279,34 @@ fn atomic_write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 impl Config {
     /// 读取配置；任何失败都回落到默认值（不因配置损坏而启动失败）。
-    /// 读出的数值统一经 [`Config::sanitize`] 收敛，避免外部 JSON 越界。
+    /// 依次执行：迁移链（旧 schema → 当前）→ 数值收敛。
     pub fn load() -> Self {
         let mut cfg = Self::read_from_disk();
+        cfg.migrate();
         cfg.sanitize();
         cfg
+    }
+
+    /// schema 迁移链：from < 当前版本时逐级升级。
+    ///
+    /// 设计约束：迁移必须幂等且向前兼容——`serde(default)` 保证新字段在
+    /// 旧配置上取默认值，迁移只处理「语义变了」的字段；每级迁移写一个
+    /// `if from < N` 块，禁止重排序（版本号即迁移顺序）。
+    fn migrate(&mut self) {
+        let from = self.schema_version;
+        if from >= SCHEMA_VERSION {
+            return;
+        }
+        if from < 1 {
+            // v0 → v1：首个带版本号的 schema，无字段语义变更。
+            // （后续迁移示例：if from < 2 { 字段改名 / 单位换算 / 枚举重映射 }）
+        }
+        self.schema_version = SCHEMA_VERSION;
+        if from > 0 {
+            // from == 0 是「无版本号的旧文件」，迁移属于正常升级；仅在
+            // 用户手工降级过版本号时提示，避免噪音
+            crate::log_info!("[config] 配置 schema 已从 v{from} 升级到 v{SCHEMA_VERSION}");
+        }
     }
 
     fn read_from_disk() -> Self {
@@ -431,5 +473,22 @@ mod tests {
         let mut restored: Config = serde_json::from_str(&text).expect("反序列化应成功");
         restored.sanitize();
         assert_eq!(restored.id.spec_idx, ID_SIZES.len() - 1);
+    }
+
+    /// 回归：无版本号的旧配置（schema_version 缺失 → 0）必须被迁移链
+    /// 升级到当前版本，且字段内容无损
+    #[test]
+    fn migrate_upgrades_versionless_config() {
+        let c = Config { schema_version: 0, ..Config::default() };
+        let text = serde_json::to_string(&c).expect("序列化应成功");
+        let mut c2: Config = serde_json::from_str(&text).expect("旧配置应可反序列化");
+        assert_eq!(c2.schema_version, 0);
+        c2.migrate();
+        assert_eq!(c2.schema_version, SCHEMA_VERSION);
+        assert_eq!(c2.model, "local-smart");
+        assert_eq!(c2.recent.len(), 0);
+        // 幂等：重复迁移不得再变
+        c2.migrate();
+        assert_eq!(c2.schema_version, SCHEMA_VERSION);
     }
 }
