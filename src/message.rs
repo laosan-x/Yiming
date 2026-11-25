@@ -43,6 +43,8 @@ pub enum Message {
     ToggleNav,
     /// 窗口尺寸变化（逻辑像素宽 / 高；首页响应式断点 + 消息中心模态比例用）
     WinResized(f32, f32),
+    /// 窗口 DPI 缩放系数变化（跨屏拖动 / 系统缩放调整；仅同步状态，布局仍用逻辑像素）
+    ScaleChanged(f32),
     /// 自绘标题栏（无系统 decorations 后的窗口控制）
     Titlebar(TitlebarMessage),
     /// 启动时解析主窗口 Id（window::oldest）

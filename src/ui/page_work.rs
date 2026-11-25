@@ -44,11 +44,11 @@ fn stage_dest(app: &App, bounds: (f32, f32)) -> iced::Rectangle {
 
 /* ═════════════════ 显示金字塔（G2/G3） ═════════════════ */
 
-/// 关键路径耗时打点：`COCOLE_PERF=1` 时输出到 stderr。
+/// 关键路径耗时打点：`COCOLE_PERF=1` 时输出（debug 构建进 app.log）。
 /// 全程本地、无遥测；用于量化「异步是否真的搬离 UI 线程」与优化收益。
 fn perf_log(stage: &str, t0: std::time::Instant) {
     if std::env::var_os("COCOLE_PERF").is_some() {
-        eprintln!("[perf] {} {:.1}ms", stage, t0.elapsed().as_secs_f32() * 1000.0);
+        crate::log_debug!("[perf] {} {:.1}ms", stage, t0.elapsed().as_secs_f32() * 1000.0);
     }
 }
 
@@ -80,6 +80,8 @@ fn set_orig_handles(w: &mut WorkState, img: &image::RgbaImage) {
 
 /// 把阻塞工作丢到 tokio 阻塞线程池，完成后映射成 Message。
 /// 使用 `spawn_blocking` 复用线程池，避免每次 `thread::spawn` 的创建/销毁开销。
+/// 后台线程 panic 时记录现场（JoinError 含 panic 信息）再降级为 None，
+/// 不再静默吞掉——上层报「线程异常退出」时日志里能查到根因。
 pub(crate) fn blocking_task<T, M>(
     f: impl FnOnce() -> T + Send + 'static,
     map: impl Fn(Option<T>) -> M + Send + 'static,
@@ -89,7 +91,15 @@ where
     M: Send + 'static,
 {
     Task::perform(
-        async move { tokio::task::spawn_blocking(f).await.ok() },
+        async move {
+            match tokio::task::spawn_blocking(f).await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    crate::log_error!("[task] 后台阻塞任务 panic：{e}");
+                    None
+                }
+            }
+        },
         map,
     )
 }
@@ -173,7 +183,11 @@ where
                     .map_err(|e| e.to_string())
             })
             .await
-            .unwrap_or_else(|_| Err(tr("读取线程异常退出").to_string()));
+            .map_err(|e| {
+                crate::log_error!("[task] 缩略图后台线程 panic：{e}");
+                tr("读取线程异常退出").to_string()
+            })
+            .and_then(|r| r);
             let _ = out.send(map(path, r)).await;
         }
     }))
@@ -407,7 +421,7 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                 let at = |x: usize, y: usize| {
                     a.get((y * iw as usize + x) * 4 + 3).copied().unwrap_or(0)
                 };
-                eprintln!(
+                crate::log_debug!(
                     "[matte] {}x{} fg={:.3} alpha(100,52)={} (1000,52)={} (700,522)={} (300,522)={}",
                     iw, ih, fg_ratio, at(100, 52), at(1000, 52), at(700, 522), at(300, 522)
                 );
@@ -1563,6 +1577,11 @@ fn refresh_result_async(app: &mut App) -> Task<Message> {
 }
 
 /// 画笔落点：keep → 255，erase → 0，按硬度做软边
+///
+/// 涂抹期间只增量更新笔刷覆盖的小块 mask；整图合成与纹理上传推迟到松手时
+/// 一次性后台提交（见 `refresh_result_async`）。这里不做线程迁移——单次
+/// stamp 的开销已被 [`stamp_circle`] 的解析几何压到微秒级（实心核零 sqrt），
+/// 引入 `Arc<Mutex<mask>>` 换来的锁序问题远大于收益。
 fn paint_at(app: &mut App, p: (f32, f32), cont: bool) {
     let w = &mut app.work;
     let (Some(src), Some(mask)) = (w.src.as_ref(), w.mask.as_mut()) else { return };
@@ -1572,6 +1591,7 @@ fn paint_at(app: &mut App, p: (f32, f32), cont: bool) {
         / 100.0;
     let target: u8 = if w.tool == Tool::Erase { 0 } else { 255 };
     let flow = w.brush_flow as f32 / 100.0;
+    let inner = r * hardness;
 
     // 连续拖动时按上次落点插值补点，避免快速涂抹断线
     let from = if cont { w.last_paint } else { None };
@@ -1596,35 +1616,93 @@ fn paint_at(app: &mut App, p: (f32, f32), cont: bool) {
             Some(f) => f.1 + (p.1 - f.1) * t,
             None => p.1,
         };
-        let x0 = (cx - r).floor() as i64;
-        let x1 = (cx + r).ceil() as i64;
-        let y0 = (cy - r).floor() as i64;
-        let y1 = (cy + r).ceil() as i64;
-        for y in y0.max(0)..=y1.min(ih - 1) {
-            for x in x0.max(0)..=x1.min(iw - 1) {
-                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-                if d > r {
-                    continue;
+        stamp_circle(mask, iw as usize, ih as usize, cx, cy, r, inner, flow, target);
+    }
+    w.last_paint = Some(p);
+}
+
+/// 单个圆形笔刷 stamp：解析几何求覆盖域 + 实心核零 sqrt。
+///
+/// 从「逐像素 sqrt + d > r 判断」改为按行解析边界：
+/// - 外边界：每行由 `dx² ≤ r² − dy²` 直接得 x 区间（无逐像素判断）；
+/// - 硬度实心核（`d ≤ inner`，默认硬度 85% 时占绝大多数像素）：a 恒为 1，
+///   拆成独立区段后**完全不需要 sqrt**；只有软边环逐像素算一次 sqrt。
+///
+/// 大笔刷（200px）快速拖动的 stamp 成本从 O(πr²·sqrt) 降到 O(软边环·sqrt)，
+/// UI 线程每鼠标事件的开销从可感知掉帧回到微秒级。
+///
+/// 纯函数（不含 App 状态），单测与朴素参考实现逐字节对拍。
+#[allow(clippy::too_many_arguments)] // 9 个参数均为 stamp 语义必需，参数对象反而模糊调用侧
+fn stamp_circle(
+    mask: &mut [u8],
+    iw: usize,
+    ih: usize,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    inner: f32,
+    flow: f32,
+    target: u8,
+) {
+    if r <= 0.0 || iw == 0 || ih == 0 {
+        return;
+    }
+    let r2 = r * r;
+    let inner2 = inner * inner;
+    let blend = |v: u8, a: f32| -> u8 {
+        (v as f32 + (target as f32 - v as f32) * a * flow).clamp(0.0, 255.0) as u8
+    };
+    let y_lo = ((cy - r).ceil() as i64).max(0);
+    let y_hi = ((cy + r).floor() as i64).min(ih as i64 - 1);
+    for y in y_lo..=y_hi {
+        let dy = y as f32 - cy;
+        let dy2 = dy * dy;
+        if dy2 >= r2 {
+            continue;
+        }
+        let half = (r2 - dy2).sqrt();
+        let x_lo = ((cx - half).ceil() as i64).max(0);
+        let x_hi = ((cx + half).floor() as i64).min(iw as i64 - 1);
+        if x_lo > x_hi {
+            continue;
+        }
+        // 实心核区间（dy² < inner² 时才有）；a 恒为 1，零 sqrt
+        let core = if dy2 < inner2 {
+            let half_in = (inner2 - dy2).sqrt();
+            let lo = ((cx - half_in).ceil() as i64).max(x_lo);
+            let hi = ((cx + half_in).floor() as i64).min(x_hi);
+            (lo <= hi).then_some((lo, hi))
+        } else {
+            None
+        };
+        let row = y as usize * iw;
+        let soft = |mask: &mut [u8], x: i64| {
+            let idx = row + x as usize;
+            let dx = x as f32 - cx;
+            let d = (dx * dx + dy2).sqrt();
+            let a = 1.0 - (d - inner) / (r - inner).max(0.001);
+            mask[idx] = blend(mask[idx], a);
+        };
+        match core {
+            Some((lo, hi)) => {
+                for x in x_lo..lo {
+                    soft(mask, x);
                 }
-                // 硬度：核心实心，外圈线性衰减
-                let inner = r * hardness;
-                let a = if d <= inner {
-                    1.0
-                } else {
-                    1.0 - (d - inner) / (r - inner).max(0.001)
-                };
-                let idx = (y as usize) * iw as usize + x as usize;
-                let cur = mask[idx] as f32;
-                let next = cur + (target as f32 - cur) * a * flow;
-                mask[idx] = next.clamp(0.0, 255.0) as u8;
+                for x in lo..=hi {
+                    let idx = row + x as usize;
+                    mask[idx] = blend(mask[idx], 1.0);
+                }
+                for x in (hi + 1)..=x_hi {
+                    soft(mask, x);
+                }
+            }
+            None => {
+                for x in x_lo..=x_hi {
+                    soft(mask, x);
+                }
             }
         }
     }
-    w.last_paint = Some(p);
-    // ⚠️ 性能关键：涂抹过程中**不再**每移动一次就全图重算 + 新建 GPU 纹理
-    // （原实现每帧 O(宽×高) 的 apply_mask + 16MB 上传，就是卡顿 + 闪跳的根因）。
-    // 蒙版只在笔刷覆盖的小块里增量更新；整图合成与纹理上传推迟到松手时一次性提交
-    // （见 `StageRelease` / `SetViewMode` 里的 `refresh_result_async`）。
 }
 
 /// 吸管：取图像坐标处的颜色作为自定义取样色
@@ -2182,13 +2260,27 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     // 左列与右侧检查器之间同样 10px（参考 `.stage` 与 `.inspector` 同为 `#pageWork` 的
     // flex 子项，间距由 `#pageWork{gap:10px}` 给出）
-    let root = row![left, inspector(app)].spacing(BODY_GAP);
+    //
+    // 窄窗口：检查器固定 300px 会挤掉舞台，改为上下堆叠（舞台在上、检查器在下），
+    // 并把左列的高度从「抢占剩余空间」降为固定比例，避免检查器被压到 0 高。
+    let root: Element<'_, Message> = if crate::ui::is_narrow(app) {
+        column![
+            container(left).width(Length::Fill).height(Length::FillPortion(3)),
+            container(inspector(app)).width(Length::Fill).height(Length::FillPortion(2)),
+        ]
+        .spacing(BODY_GAP)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        Element::from(row![left, inspector(app)].spacing(BODY_GAP))
+    };
 
     // 「笔刷属性」下拉面板：仅在展开时叠一层浮层，覆盖在内容之上、点击外部收起。
     // 与参考 `.brush-pop{position:absolute;top:calc(100%+8px);left:0}` 对齐（锚在工具栏左下）。
     let base: Element<'_, Message> = match brush_props_popover(w) {
         Some(pop) => stack![root, pop].into(),
-        None => root.into(),
+        None => root,
     };
     base
 }
@@ -2520,6 +2612,7 @@ fn empty_state<'a>() -> Element<'a, Message> {
 
 fn inspector<'a>(app: &'a App) -> Element<'a, Message> {
     let w = &app.work;
+    let narrow = crate::ui::is_narrow(app);
 
     // 推理引擎
     // 模型下拉 = 色键预设 + models/ 目录扫描到的神经网络模型（插件式发现）
@@ -3129,7 +3222,11 @@ fn inspector<'a>(app: &'a App) -> Element<'a, Message> {
             .direction(Direction::Vertical(Scrollbar::new().width(3).scroller_width(3)))
             .style(scrollbar_style),
     )
-    .width(Length::Fixed(INSPECTOR_W))
+    .width(if narrow {
+        Length::Fill
+    } else {
+        Length::Fixed(INSPECTOR_W)
+    })
     .height(Length::Fill)
     .style(panel)
     .into()
@@ -3229,5 +3326,91 @@ mod tests {
         assert!(is_batch_selected(Some(p), p));
         assert!(!is_batch_selected(Some(Path::new("other.png")), p));
         assert!(!is_batch_selected(None, p));
+    }
+
+    /// 朴素参考实现：重构前的逐像素 sqrt + d > r 判断版本（语义基准）。
+    #[allow(clippy::too_many_arguments)] // 与 stamp_circle 同签名，便于对拍
+    fn stamp_circle_naive(
+        mask: &mut [u8],
+        iw: usize,
+        ih: usize,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        inner: f32,
+        flow: f32,
+        target: u8,
+    ) {
+        if r <= 0.0 {
+            return;
+        }
+        let x0 = (cx - r).floor() as i64;
+        let x1 = (cx + r).ceil() as i64;
+        let y0 = (cy - r).floor() as i64;
+        let y1 = (cy + r).ceil() as i64;
+        for y in y0.max(0)..=y1.min(ih as i64 - 1) {
+            for x in x0.max(0)..=x1.min(iw as i64 - 1) {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if d > r {
+                    continue;
+                }
+                let a = if d <= inner {
+                    1.0
+                } else {
+                    1.0 - (d - inner) / (r - inner).max(0.001)
+                };
+                let idx = (y as usize) * iw + x as usize;
+                let cur = mask[idx] as f32;
+                let next = cur + (target as f32 - cur) * a * flow;
+                mask[idx] = next.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// 回归：解析几何版 stamp_circle 必须与朴素参考实现逐字节一致。
+    /// 覆盖实心核 / 纯软边 / 部分出界 / 低透明度等典型参数组合。
+    #[test]
+    fn stamp_circle_matches_naive_reference() {
+        let (iw, ih) = (97usize, 53usize);
+        type StampCase = ((f32, f32), f32, f32, f32, u8);
+        let cases: &[StampCase] = &[
+            ((48.0, 26.0), 12.0, 0.85, 1.0, 255), // 默认：实心核 + 软边环
+            ((48.0, 26.0), 12.0, 0.85, 1.0, 0),   // 擦除
+            ((10.5, 7.25), 30.0, 0.0, 0.6, 255),  // 硬度 0：纯软边，无实心核
+            ((90.0, 45.0), 20.0, 0.5, 1.0, 255),  // 大幅出界裁剪
+            ((-5.0, -5.0), 15.0, 0.85, 1.0, 255), // 完全负象限出界
+            ((96.0, 52.0), 18.0, 1.0, 1.0, 0),    // 硬度 100%：全实心
+            ((48.0, 26.0), 0.4, 0.85, 1.0, 255),  // 亚像素笔刷
+        ];
+        for ((cx, cy), r, hardness, flow, target) in cases {
+            let inner = r * hardness;
+            let mut a = vec![0u8; iw * ih];
+            let mut b = vec![0u8; iw * ih];
+            stamp_circle(&mut a, iw, ih, *cx, *cy, *r, inner, *flow, *target);
+            stamp_circle_naive(&mut b, iw, ih, *cx, *cy, *r, inner, *flow, *target);
+            assert_eq!(
+                a,
+                b,
+                "stamp_circle 与参考实现不一致 @ c=({cx},{cy}) r={r} hardness={hardness} flow={flow} target={target}"
+            );
+        }
+    }
+
+    /// 叠加两笔的顺序也必须一致（涂抹是增量操作，第二次 stamp 输入依赖第一次）
+    #[test]
+    fn stamp_circle_two_strokes_match_naive() {
+        let (iw, ih) = (80usize, 60usize);
+        let strokes: &[(f32, f32, f32, f32, u8)] = &[
+            (40.0, 30.0, 14.0, 0.85, 255),
+            (46.0, 34.0, 10.0, 0.6, 0),
+        ];
+        let mut a = vec![0u8; iw * ih];
+        let mut b = vec![0u8; iw * ih];
+        for &(cx, cy, r, hardness, target) in strokes {
+            let inner = r * hardness;
+            stamp_circle(&mut a, iw, ih, cx, cy, r, inner, 1.0, target);
+            stamp_circle_naive(&mut b, iw, ih, cx, cy, r, inner, 1.0, target);
+        }
+        assert_eq!(a, b);
     }
 }

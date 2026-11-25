@@ -402,6 +402,20 @@ enum OneOutcome {
     Error(String),
 }
 
+/// 下载专用 Agent：连接 15s / **单次 socket 读 30s** 超时。
+///
+/// 此前 `ureq::get(url).call()` 是裸请求——连接成功后对端 stall（弱网、
+/// 镜像代理半死）时 `reader.read()` 会无限阻塞：下载线程挂死、进度条冻结、
+/// 取消令牌要等下一次 read 返回才能生效。timeout_read 在每次读操作上生效，
+/// stall 超过 30s 即报错换源；正常流式下载远快于该阈值，零误伤。
+/// 与清单检查的 `.timeout(10s)`（整体超时）互补——大文件不能用整体超时。
+pub(crate) fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .build()
+}
+
 /// 阻塞式多源下载（在独立线程跑）：
 /// 逐个候选源尝试（主源 → 镜像源），单源网络失败或哈希不匹配自动换
 /// 下一源；全部源耗尽才向 UI 报失败。
@@ -465,7 +479,7 @@ fn download_one(
     // 进度归零：多源重试时 UI 进度条从头计
     let _ = tx.send(DownloadEvent::Progress { received: 0, total: None });
 
-    let resp = match ureq::get(url).call() {
+    let resp = match download_agent().get(url).call() {
         Ok(r) => r,
         Err(e) => {
             return OneOutcome::Error(trf("连接失败：{}", &[&e.to_string()]));

@@ -24,12 +24,51 @@ use crate::ui;
 /// 轻提示存活时长（对应原项目 `ui/toast.js` 里的 `setTimeout(..., 2400)`）
 const TOAST_MS: u64 = 2400;
 
+/// DPI 诊断日志：release 版是 `windows_subsystem`，stderr 无处可看，
+/// 统一走 core::logging 落盘到 app.log（%LOCALAPPDATA%，标准用户必可写；
+/// 此前写 exe 目录在 admin 安装到 Program Files 后会静默失败）。
+fn dpi_log(msg: &str) {
+    crate::log_info!("[dpi] {msg}");
+}
+
+/// 尽早声明 Per-Monitor DPI 感知（V2）。
+///
+/// 关键：非 DPI-aware 进程调用 `GetDpiForSystem` 会返回假的 96，
+/// `EnumDisplaySettingsW` 拿到的物理尺寸也就无法正确换算成逻辑像素。
+/// winit 稍后也会做同样的设置，重复调用只会返回失败，无副作用。
+/// 同样用动态加载，避免老系统因缺少该导出而无法启动。
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        use windows::core::{PCSTR, PCWSTR};
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let Ok(module) = (unsafe { GetModuleHandleW(PCWSTR::from_raw(user32.as_ptr())) }) else {
+            return;
+        };
+        let Some(proc) = (unsafe {
+            GetProcAddress(module, PCSTR::from_raw(c"SetProcessDpiAwarenessContext".as_ptr().cast()))
+        }) else {
+            return;
+        };
+        let set_context: unsafe extern "system" fn(isize) -> i32 = unsafe { std::mem::transmute(proc) };
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+        let _ = unsafe { set_context(-4) };
+    });
+}
+
 /// 获取系统 DPI（Windows）。
 /// 使用 `GetDpiForSystem` API（Windows 10 1607+），失败时回退到 96。
 #[cfg(windows)]
 fn get_system_dpi() -> f32 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static CACHED_DPI: AtomicU32 = AtomicU32::new(0);
+
+    // 必须先 aware，否则 API 返回假的 96（非 aware 进程被系统虚拟化）
+    enable_dpi_awareness();
 
     let cached = CACHED_DPI.load(Ordering::Relaxed);
     if cached != 0 {
@@ -67,6 +106,131 @@ fn get_system_dpi() -> f32 {
     96.0
 }
 
+/// 主屏逻辑工作区尺寸（逻辑像素）。
+///
+/// `window_settings()` 在 winit 创建事件循环之前调用，此时 `GetSystemMetrics`
+/// 可能仍返回虚拟化后的值，直接除缩放会二次缩小。改用
+/// `EnumDisplaySettingsW` 取真实物理分辨率（不受 DPI-aware 状态影响），
+/// 再按系统 DPI 换算成逻辑像素。
+///
+/// 不用 `GetSystemMetricsForDPI`：实测部分 Windows 11 构建（26200）的
+/// user32.dll 并未导出该符号，动态加载会静默失败。
+#[cfg(windows)]
+fn primary_screen_logical_size(dpi: f32) -> Option<(f32, f32)> {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    };
+
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if !unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+        return None;
+    }
+    let scale = dpi / 96.0;
+    Some((
+        mode.dmPelsWidth as f32 / scale,
+        mode.dmPelsHeight as f32 / scale,
+    ))
+}
+
+/// 把屏幕逻辑尺寸钳制为窗口的 (初始宽, 初始高, 最小宽, 最小高)。
+///
+/// 设计目标 1440×900，四边各留 30px；屏幕放不下时按可用工作区收缩，
+/// 最小尺寸同步收缩，避免高 DPI（如 200% 的 1080p 只有 960×540 逻辑像素）
+/// 下窗口比屏幕还大、导致标题栏与侧栏被裁。
+fn clamp_window_size(screen_w: f32, screen_h: f32) -> (f32, f32, f32, f32) {
+    let avail_w = (screen_w - 60.0).max(480.0);
+    let avail_h = (screen_h - 60.0).max(360.0);
+    let w = avail_w.min(1440.0);
+    let h = avail_h.min(900.0);
+    (w, h, 1024.0f32.min(avail_w), 640.0f32.min(avail_h))
+}
+
+/// 启动时按主屏逻辑工作区决定窗口尺寸，不再硬编码居中。
+fn initial_window_size() -> (f32, f32, f32, f32) {
+    #[cfg(windows)]
+    {
+        let dpi = get_system_dpi();
+        let (screen_w, screen_h) = primary_screen_logical_size(dpi).unwrap_or_else(|| {
+            // 回退：非 DPI-aware 进程下 GetSystemMetrics 返回的就是逻辑像素，
+            // 直接用原值，避免再除一次 scale 把窗口算得过小。
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            (
+                unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32,
+                unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32,
+            )
+        });
+        clamp_window_size(screen_w, screen_h)
+    }
+    #[cfg(not(windows))]
+    {
+        clamp_window_size(1920.0, 1080.0)
+    }
+}
+
+/// 按「窗口实际所在屏」的 DPI 重新校正初始尺寸。
+///
+/// `initial_window_size()` 只能用主屏 DPI（`GetDpiForSystem`）：窗口由 Windows
+/// 决定初始位置，若它落在另一块不同缩放的显示器上，初始尺寸就会按错误的缩放算。
+/// 拿到窗口实测 `scale_factor`（由 `window::scale_factor(id)` 提供，反映窗口所在屏）
+/// 后，用主屏物理分辨率按该缩放重算逻辑尺寸，即可得到与当前屏匹配的目标尺寸。
+///
+/// 返回值仅在「重算结果与当前尺寸差得足够明显」时才有意义——调用方据此决定
+/// 是否真的 resize，避免每次跨屏拖动都把用户手动调整过的窗口尺寸强行改回去。
+#[cfg(windows)]
+fn corrected_window_size(current_scale: f32) -> Option<(f32, f32, f32, f32)> {
+    let primary_dpi = get_system_dpi();
+    let (phys_w, phys_h) = primary_screen_logical_size(primary_dpi).map(|(w, h)| {
+        let s = primary_dpi / 96.0;
+        (w * s, h * s)
+    })?;
+    // 用窗口实测缩放把物理尺寸换算成「窗口所在屏」的逻辑像素
+    let scale = current_scale.max(0.5);
+    Some(clamp_window_size(phys_w / scale, phys_h / scale))
+}
+
+#[cfg(not(windows))]
+fn corrected_window_size(_current_scale: f32) -> Option<(f32, f32, f32, f32)> {
+    None
+}
+
+/// 首次拿到窗口实测缩放时，按「窗口实际所在屏」的正确 DPI 校正初始尺寸。
+///
+/// 初始尺寸由 [`window_settings`] 用主屏 DPI 预先算好；若窗口落在另一块不同
+/// 缩放的显示器上，尺寸就会偏大/偏小。这里用实测缩放重算并 resize 一次。
+///
+/// 只做一次（`dpi_size_corrected` 置位后不再触发）：之后用户可能手动调整过
+/// 窗口，再次跨屏拖动时不应被强行覆盖。若缩放先于窗口 Id 到达（`win_id` 仍为
+/// None），则保持未校正状态，等 `WinIdResolved` 里再补一次。
+fn correct_size_once<M: 'static>(app: &mut App, scale: f32) -> Task<M> {
+    if app.dpi_size_corrected {
+        return Task::none();
+    }
+    let Some(id) = app.win_id else {
+        return Task::none();
+    };
+    app.dpi_size_corrected = true;
+    let Some((target_w, target_h, min_w, min_h)) = corrected_window_size(scale) else {
+        return Task::none();
+    };
+    if (app.win_w - target_w).abs() <= 4.0 && (app.win_h - target_h).abs() <= 4.0 {
+        return Task::none();
+    }
+    dpi_log(&format!(
+        "按窗口屏缩放 {:.2} 校正尺寸 {:.0}x{:.0} -> {:.0}x{:.0}",
+        scale, app.win_w, app.win_h, target_w, target_h
+    ));
+    Task::batch([
+        window::resize(id, iced::Size::new(target_w, target_h)),
+        window::set_min_size(id, Some(iced::Size::new(min_w, min_h))),
+    ])
+}
+
+
 /* ═════════════════ 顶层状态 ═════════════════ */
 
 /// 一条轻提示（对应原项目的 `.toast` / `.toast.err`）
@@ -97,6 +261,9 @@ pub struct App {
     pub win_w: f32,
     /// 当前窗口高度（逻辑像素；消息中心等模态的比例尺寸用）
     pub win_h: f32,
+    /// 当前窗口的 DPI 缩放系数（由 Rescaled 事件 / scale_factor 查询维护；
+    /// 仅用于诊断与状态显示，布局仍用逻辑像素，避免重复乘 DPI）
+    pub scale_factor: f32,
     /// 持久化配置（写系统配置目录的 JSON）
     pub config: Config,
     /// 提示条队列（旧的在最上，最多 3 条）
@@ -151,6 +318,9 @@ pub struct App {
     pub win_maximized: bool,
     /// Win11 圆角 / 阴影已恢复（decorations: false 后经 DWM 补回；失败随 resize 重试）
     pub win_frame_fixed: bool,
+    /// 是否已完成「按窗口所在屏 DPI 校正初始尺寸」。
+    /// 只做一次：校正后用户可能手动调整窗口，再次跨屏不该把尺寸强行改回去。
+    pub dpi_size_corrected: bool,
     /// 打赏弹窗展开中
     pub sponsor_open: bool,
     /// 选中的建议金额（元；打赏弹窗提示文案用）
@@ -672,7 +842,7 @@ impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let t0 = std::time::Instant::now();
         let config = Config::load();
-        eprintln!("[boot] 配置读取 {:?}", t0.elapsed());
+        crate::log_info!("[boot] 配置读取 {:?}", t0.elapsed());
         let first = !config.seen_onboarding;
         // 主题：模式解析 + 自定义强调色；语言
         let system_dark = crate::theme::system_prefers_dark();
@@ -692,6 +862,7 @@ impl App {
             nav_collapsed: config.nav_collapsed,
             win_w: 1440.0,
             win_h: 900.0,
+            scale_factor: get_system_dpi() / 96.0,
             work: WorkState {
                 params: config.params.clone(),
                 brush_size: config.brush.size,
@@ -747,6 +918,7 @@ impl App {
             win_id: None,
             win_maximized: false,
             win_frame_fixed: false,
+            dpi_size_corrected: false,
             sponsor_open: false,
             sponsor_amount: 9.9,
             sponsor_custom: String::new(),
@@ -760,13 +932,16 @@ impl App {
         }
         // 关于页 Markdown 预载（进入页面时也会刷新，读取外部编辑后的内容）
         ui::page_about::load_markdown(&mut app);
-        eprintln!("[boot] 关于页内容 {:?}", t0.elapsed());
-        // 启动即扫描 models/ 目录 + 外置插件目录（插件式模型发现）
-        let plugin_dir = app.config.plugin_dir.as_deref();
-        let (mdir, models) = crate::core::nn::scan(plugin_dir);
-        eprintln!("[boot] 模型扫描 {:?}", t0.elapsed());
-        app.work.models_dir = mdir;
-        app.work.nn_models = models;
+        crate::log_info!("[boot] 关于页内容 {:?}", t0.elapsed());
+        // 启动模型扫描改走后台（与 RescanModels / ModelsScanned 同链路）：
+        // 非 builtin_spec 命名约定的插件模型要读 ONNX 元数据，扫盘 + 解析
+        // 可能碰上大文件或网络盘，不能挡在首帧前。models_dir / nn_models
+        // 先留空，扫描完成经 ModelsScanned 回填（下拉框毫秒级后到）。
+        let plugin_dir = app.config.plugin_dir.clone();
+        let scan_task = ui::page_work::blocking_task(
+            move || crate::core::nn::scan(plugin_dir.as_deref()),
+            |r| Message::Work(WorkMessage::ModelsScanned(r)),
+        );
         // 诊断钩子（与 canvas_view 的 COCOLE_DEBUG_CANVAS 同族）：
         // COCOLE_DEBUG_VIEW=compare|original 让启动即落到指定视图模式。
         // iced 无法从外部脚本驱动控件，截图验证只能靠它直达目标状态。
@@ -914,7 +1089,7 @@ impl App {
         // 解析主窗口 Id（自绘标题栏的拖动 / 最小化 / 最大化 / 关闭任务都要用），
         // 并回查一次最大化状态（iced 0.14 无 MAIN 常量，只能经 oldest() 取）
         let win_id = iced::window::oldest().map(Message::WinIdResolved);
-        let mut tasks = vec![welcome, auto_check, win_id, id_batch];
+        let mut tasks = vec![welcome, auto_check, win_id, id_batch, scan_task];
         if let Some(t) = startup {
             tasks.push(t);
         }
@@ -944,7 +1119,7 @@ impl App {
     fn push_toast(&mut self, text: String, err: bool) {
         self.toast_seq += 1;
         if std::env::var_os("COCOLE_DEBUG_CANVAS").is_some() {
-            eprintln!("[toast] +{} err={} {}", self.toast_seq, err, text);
+            crate::log_debug!("[toast] +{} err={} {}", self.toast_seq, err, text);
         }
         self.toasts.push(Toast {
             id: self.toast_seq,
@@ -1063,7 +1238,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToastExpire(id) => {
             app.toasts.retain(|t| t.id != id);
             if std::env::var_os("COCOLE_DEBUG_CANVAS").is_some() {
-                eprintln!("[toast] -{} (队列剩 {})", id, app.toasts.len());
+                crate::log_debug!("[toast] -{} (队列剩 {})", id, app.toasts.len());
             }
             Task::none()
         }
@@ -1225,8 +1400,21 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
                 Some(id) => iced::window::is_maximized(id).map(Message::WinMaximized),
                 None => Task::none(),
             };
+            // 主动查询一次：启动后若窗口直接落在另一块不同缩放的显示器上，
+            // Rescaled 事件可能不会发出，只有初次查询能拿到正确系数。
+            let scale = match id {
+                Some(id) => iced::window::scale_factor(id).map(Message::ScaleChanged),
+                None => Task::none(),
+            };
             let frame = fix_window_frame(app);
-            Task::batch([maximize, frame])
+            Task::batch([maximize, scale, frame])
+        }
+        Message::ScaleChanged(scale) => {
+            if (app.scale_factor - scale).abs() > 0.001 {
+                dpi_log(&format!("scale factor {} -> {}", app.scale_factor, scale));
+                app.scale_factor = scale;
+            }
+            correct_size_once(app, scale)
         }
         Message::WinFrameFixed(ok) => {
             app.win_frame_fixed = ok;
@@ -1367,7 +1555,7 @@ fn update_updater(app: &mut App, msg: UpdaterMessage) -> Task<Message> {
                     if manual {
                         app.toast_err(trf("检查更新失败：{}", &[&e]));
                     } else {
-                        eprintln!("[updater] 后台检查失败（静默）：{e}");
+                        crate::log_warn!("[updater] 后台检查失败（静默）：{e}");
                     }
                 }
             }
@@ -1514,6 +1702,8 @@ pub fn subscription(app: &App) -> iced::Subscription<Message> {
         window::Event::FileDropped(path) => Some(Message::DroppedFile(path)),
         window::Event::FileHovered(_) => Some(Message::DropHover(true)),
         window::Event::FilesHoveredLeft => Some(Message::DropHover(false)),
+        // 跨显示器拖动 / 系统缩放调整后同步真实 scale factor（诊断用）
+        window::Event::Rescaled(scale) => Some(Message::ScaleChanged(scale)),
         _ => None,
     });
 
@@ -1847,11 +2037,17 @@ fn fix_window_frame(app: &App) -> Task<Message> {
 }
 
 pub fn window_settings() -> window::Settings {
+    let (w, h, min_w, min_h) = initial_window_size();
+    dpi_log(&format!(
+        "主屏 {} DPI / 初始窗口 {:.0}x{:.0} 逻辑像素 / 最小 {:.0}x{:.0}",
+        get_system_dpi(), w, h, min_w, min_h
+    ));
     window::Settings {
-        // 与原项目 tauri.conf.json 的窗口配置保持一致
-        size: iced::Size::new(1440.0, 900.0),
-        min_size: Some(iced::Size::new(1024.0, 640.0)),
-        position: window::Position::Centered,
+        // 按屏幕逻辑工作区钳制：高缩放 / 小屏下不再出现标题栏或侧栏被裁
+        size: iced::Size::new(w, h),
+        min_size: Some(iced::Size::new(min_w, min_h)),
+        // 由 Windows 负责初始位置；Centered 在缩放混合的多屏环境会算错原点
+        position: window::Position::Default,
         icon: window_icon(),
         // 隐藏系统原生标题栏，改用 shell::titlebar 自绘（拖动/双击最大化/窗口控制
         // 经 TitlebarMessage 驱动；边缘缩放由 winit 对无装饰+resizable 窗口的原生
@@ -1867,16 +2063,9 @@ pub fn window_settings() -> window::Settings {
 /// 加载失败时回退到内嵌的 `icon-badge.png`。
 /// 图标会被缩放到 256x256（Windows 标准最大图标尺寸）。
 fn window_icon() -> Option<window::Icon> {
-    // 调试日志写入文件（release 版无控制台）
+    // 诊断日志统一走 core::logging（release 版无控制台，exe 目录不可写）
     fn log(msg: &str) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("icon_debug.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{}", msg);
-        }
+        crate::log_debug!("[icon] {msg}");
     }
 
     log("[icon] window_icon() called");
@@ -2012,5 +2201,60 @@ mod tests {
         assert_eq!(w.recompute_seq, 3);
         assert_eq!(*w.matte_cancel_rx.borrow(), 3);
         assert!(!w.busy);
+    }
+
+    /// 真实 Windows API 冒烟：确认 EnumDisplaySettingsW 能拿到合理逻辑尺寸
+    #[cfg(windows)]
+    #[test]
+    fn primary_screen_logical_size_is_sane() {
+        let dpi = get_system_dpi();
+        let (w, h) = primary_screen_logical_size(dpi).expect("EnumDisplaySettingsW 应可用");
+        eprintln!("[dpi] 主屏逻辑 {w:.0}x{h:.0} @ {dpi:.0} DPI");
+        assert!(w >= 640.0 && h >= 480.0, "屏幕逻辑尺寸异常: {w}x{h}");
+        let (init_w, init_h, min_w, min_h) = clamp_window_size(w, h);
+        assert!(init_w <= w - 20.0 && init_h <= h - 20.0);
+        assert!(min_w <= init_w && min_h <= init_h);
+    }
+
+    /// 回归：常见逻辑分辨率下窗口必须放得进屏幕，且最小尺寸不超过初始尺寸
+    #[test]
+    fn clamp_window_size_fits_common_logical_screens() {
+        // (屏幕逻辑宽, 高) → (初始宽, 高)
+        let cases: &[(f32, f32, f32, f32)] = &[
+            (1920.0, 1080.0, 1440.0, 900.0), // 100% 1080p
+            (1366.0, 768.0, 1306.0, 708.0),  // 100% 1366x768
+            (1280.0, 720.0, 1220.0, 660.0),  // 150% 1080p
+            (960.0, 540.0, 900.0, 480.0),    // 200% 1080p
+        ];
+        for &(screen_w, screen_h, want_w, want_h) in cases {
+            let (w, h, min_w, min_h) = clamp_window_size(screen_w, screen_h);
+            assert_eq!((w, h), (want_w, want_h), "screen {screen_w}x{screen_h}");
+            assert!(w <= screen_w - 20.0, "窗口宽 {w} 超过屏幕 {screen_w}");
+            assert!(h <= screen_h - 20.0, "窗口高 {h} 超过屏幕 {screen_h}");
+            assert!(min_w <= w && min_h <= h, "最小尺寸大于初始尺寸");
+            assert!(min_w <= screen_w - 20.0 && min_h <= screen_h - 20.0);
+        }
+    }
+
+    /// 窗口落在不同缩放的显示器上时，按实测缩放重算的逻辑尺寸应与屏幕匹配。
+    ///
+    /// 模拟：物理分辨率固定 1920×1080，主屏 100%（初始按 1920×1080 逻辑算），
+    /// 窗口实际落在 150% 的副屏上 —— 该屏逻辑分辨率是 1280×720，
+    /// 校正后窗口必须收缩到放得进 1280×720。
+    #[test]
+    fn corrected_size_tracks_window_monitor_scale() {
+        let phys = (1920.0_f32, 1080.0_f32);
+        let cases: &[(f32, f32, f32)] = &[
+            (1.0, 1440.0, 900.0), // 100%：逻辑 1920×1080
+            (1.5, 1220.0, 660.0), // 150%：逻辑 1280×720
+            (2.0, 900.0, 480.0),  // 200%：逻辑 960×540
+        ];
+        for &(scale, want_w, want_h) in cases {
+            let logical = (phys.0 / scale, phys.1 / scale);
+            let (w, h, min_w, min_h) = clamp_window_size(logical.0, logical.1);
+            assert_eq!((w, h), (want_w, want_h), "scale {scale}: 逻辑 {:?}", logical);
+            assert!(w <= logical.0 - 20.0 && h <= logical.1 - 20.0);
+            assert!(min_w <= w && min_h <= h);
+        }
     }
 }

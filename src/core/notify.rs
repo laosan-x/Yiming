@@ -40,7 +40,7 @@ fn window_contains(now_m: u32, start_m: u32, end_m: u32) -> bool {
 /// 发系统通知（免打扰时段内静默跳过；失败仅打日志不影响主流程）
 pub fn system_notify(title: &str, body: &str, cfg: &DndConfig) {
     if in_dnd(cfg) {
-        eprintln!("[notify] 免打扰时段，静默：{title}");
+        crate::log_info!("[notify] 免打扰时段，静默：{title}");
         return;
     }
     #[cfg(target_os = "windows")]

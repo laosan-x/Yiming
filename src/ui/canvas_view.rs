@@ -376,7 +376,7 @@ impl<'a> canvas::Program<Message> for StageView<'a> {
                 | if self.result.is_some() { 4 } else { 0 }
                 | if self.original.is_some() { 8 } else { 0 };
             if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
-                eprintln!(
+                crate::log_debug!(
                     "[canvas] kind={:?} result={} original={} img={:?} zoom={} bounds={:?}",
                     self.kind,
                     self.result.is_some(),

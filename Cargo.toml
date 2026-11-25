@@ -7,7 +7,12 @@ license = "Apache-2.0"
 
 [dependencies]
 # ── UI：iced（Elm 架构 + wgpu 渲染，纯 Rust，无 WebView） ──
-iced = { version = "0.14", features = ["canvas", "image", "svg", "tokio", "advanced", "markdown"] }
+# 注：不再启用 `svg` feature——resvg/usvg 字体整形链约 20 个 crate 只为渲染
+# 图标，已由 icons.rs 的「SVG 子集解析 + tiny-skia 光栅化」替代（见该模块注释）。
+iced = { version = "0.14", features = ["canvas", "image", "tokio", "advanced", "markdown"] }
+
+# 图标光栅化（与 iced_tiny_skia 同版本，零新增二进制；去 png-format 等非必需 feature）
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 # ── 图像：解码 / 编码 / 缩放 / 旋转 ──
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
@@ -39,6 +44,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Registry",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
 ] }
 
 # ── ONNX Runtime（本地神经网络抠图：MODNet / U²-NetP / BiRefNet / 用户插件） ──
@@ -69,3 +75,9 @@ codegen-units = 1
 strip = true
 # 静态链接 C 运行时库，避免目标电脑需要安装 VC++ Redistributable
 # 注：rustflags 已移至 .cargo/config.toml
+
+# 项目位于 SMB 网络盘：增量编译的锁文件在会话结束后删除失败（os error 5），
+# 且 target 被多台机器共享时锁目录互相冲突。禁用增量编译换取零构建警告；
+# 代价是改源码后单 crate 全量重编译（依赖仍走缓存）。
+[profile.dev]
+incremental = false

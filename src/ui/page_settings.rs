@@ -211,6 +211,7 @@ pub fn update(app: &mut App, msg: SettingsMessage) -> Task<Message> {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    let narrow = crate::ui::is_narrow(app);
     let mut nav: iced::widget::Column<'_, Message> = column![].spacing(3);
     for (i, (label, icon_name)) in PANELS.iter().enumerate() {
         let active = app.settings_panel == i;
@@ -233,8 +234,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let nav_col: Element<'_, Message> = container(column![text(tr("设置分类")).size(FS_XS).color(TXT3()), nav].spacing(8))
         .padding(pad(14.0, 10.0, 14.0, 10.0))
-        .width(Length::Fixed(196.0))
-        .height(Length::Fill)
+        .width(if narrow {
+            Length::Fill
+        } else {
+            Length::Fixed(196.0)
+        })
+        .height(if narrow {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
         .style(panel)
         .into();
 
@@ -252,7 +261,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
 
     // 参考 `.settings-layout{display:flex;gap:28px}`：分类导航与内容区之间 28px
-    row![nav_col, body].spacing(28.0).into()
+    //
+    // 窄窗口：196px 的分类导航放在左侧会把右侧设置项挤得过窄，
+    // 改为上下堆叠（分类导航在上、内容区在下）。
+    if narrow {
+        column![nav_col, body]
+            .spacing(14.0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![nav_col, body].spacing(28.0).into()
+    }
 }
 
 /* ═════════════════ 各面板 ═════════════════ */

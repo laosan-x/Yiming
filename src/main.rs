@@ -66,11 +66,14 @@ fn load_cjk_fonts() -> FontSet {
             }
         }
     }
-    eprintln!("[font] 未找到中文字体，界面中文可能显示为方块");
+    crate::log_warn!("[font] 未找到中文字体，界面中文可能显示为方块");
     FontSet { regular: None, bold: None }
 }
 
 fn main() -> iced::Result {
+    // 全局 panic hook：panic 现场落盘到 app.log（必须在一切业务逻辑之前）
+    crate::core::logging::install_panic_hook();
+
     // 开发用诊断子命令：导出蒙版裸字节，便于与原版 JS 内核逐字节比对
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--dump-mask") {
@@ -90,7 +93,7 @@ fn main() -> iced::Result {
 
     let t_font = std::time::Instant::now();
     let fonts = load_cjk_fonts();
-    eprintln!("[boot] 字体加载 {:?}", t_font.elapsed());
+    crate::log_info!("[boot] 字体加载 {:?}", t_font.elapsed());
     if let Some((bytes, name)) = fonts.regular {
         app = app.font(bytes).default_font(iced::Font::with_name(name));
         theme::set_bold_family(fonts.bold.is_some().then_some(name));
@@ -99,7 +102,7 @@ fn main() -> iced::Result {
         app = app.font(bold);
     }
 
-    eprintln!("[boot] 前置阶段合计 {:?}", t0.elapsed());
+    crate::log_info!("[boot] 前置阶段合计 {:?}", t0.elapsed());
     app.run()
 }
 

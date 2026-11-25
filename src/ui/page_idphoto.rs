@@ -1008,7 +1008,7 @@ fn spawn_single_render(job: RenderJob) -> Task<Message> {
             let img = compose_single(&fg_rot, spec, bg_color, render_mode, zoom, off_y, dpi);
             let t_compose = t0.elapsed() - t_erode - t_rot;
             if diag {
-                eprintln!(
+                crate::log_debug!(
                     "[diag] idphoto single seq={seq} work={}x{}: 腐蚀 {:?} 旋转 {:?} 合成 {:?}",
                     work.width(),
                     work.height(),
@@ -1111,7 +1111,7 @@ fn spawn_sheet_render(job: RenderJob) -> Task<Message> {
             let meta = sheet_text(&paper, &plan);
             let t_layout = t0.elapsed() - t_erode;
             if diag {
-                eprintln!(
+                crate::log_debug!(
                     "[diag] idphoto sheet seq={seq} work={}x{}: 腐蚀 {:?} 合成+排版 {:?}",
                     work.width(),
                     work.height(),
@@ -1283,7 +1283,7 @@ fn batch_export_task(
                 match r {
                     Ok(Ok(out_path)) => {
                         ok += 1;
-                        eprintln!("[batch] ✓ {out_path}");
+                        crate::log_info!("[batch] ✓ {out_path}");
                         let _ = tx.send(BatchExportEvent::Done { idx });
                     }
                     outcome => {
@@ -1305,7 +1305,7 @@ fn batch_export_task(
         // 终态由 stream 侧在 join 之后发送：即使后台线程因未捕获 panic 提前
         // 退出，状态机也必定收到 Finished，batch_exporting 不会永久锁死。
         let (ok, fail) = handle.join().unwrap_or_else(|_| {
-            eprintln!("[batch] 后台线程异常退出，已发送终止事件");
+            crate::log_error!("[batch] 后台线程异常退出，已发送终止事件");
             (0, job_count)
         });
         let _ = out
@@ -1502,6 +1502,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .center_x(Length::Fill)
         .center_y(Length::Fill)
+        .into()
+    } else if crate::ui::is_narrow(app) {
+        // 窄窗口：侧栏固定 300px 会挤掉预览区，改为上下堆叠（预览在上、侧栏在下）。
+        column![
+            container(preview(app)).width(Length::Fill).height(Length::FillPortion(3)),
+            container(side(app)).width(Length::Fill).height(Length::FillPortion(2)),
+        ]
+        .spacing(18)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     } else {
         row![preview(app), side(app)].spacing(18).into()
@@ -1903,6 +1913,7 @@ fn action_btn<'a>(
 
 fn side<'a>(app: &'a App) -> Element<'a, Message> {
     let s = &app.id;
+    let narrow = crate::ui::is_narrow(app);
 
     // 规格下拉：按用途分组前缀（国内通用/出入境/考试报名/证件办理），
     // 20 项平铺时找「研究生考试」这类条目要扫全表
@@ -2195,7 +2206,11 @@ fn side<'a>(app: &'a App) -> Element<'a, Message> {
         .direction(Direction::Vertical(Scrollbar::new().width(3).scroller_width(3)))
         .style(scrollbar_style),
     )
-    .width(Length::Fixed(INSPECTOR_W))
+    .width(if narrow {
+        Length::Fill
+    } else {
+        Length::Fixed(INSPECTOR_W)
+    })
     .height(Length::Fill)
     .style(panel)
     .into()

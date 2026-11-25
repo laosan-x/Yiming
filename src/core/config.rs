@@ -284,12 +284,12 @@ impl Config {
         match serde_json::from_str::<Self>(text) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[config] 解析失败，回落默认配置：{e}");
+                crate::log_warn!("[config] 解析失败，回落默认配置：{e}");
                 let backup = path.with_extension("json.bad");
                 match std::fs::rename(path, &backup) {
-                    Ok(()) => eprintln!("[config] 已保留损坏文件：{}", backup.display()),
+                    Ok(()) => crate::log_info!("[config] 已保留损坏文件：{}", backup.display()),
                     Err(re) => {
-                        eprintln!("[config] 损坏文件保留失败（{}）：{re}", backup.display())
+                        crate::log_warn!("[config] 损坏文件保留失败（{}）：{re}", backup.display())
                     }
                 }
                 Self::default()
@@ -330,10 +330,10 @@ impl Config {
                 // 同目录 tmp + rename：掉电或写入中断只会留下 .tmp，
                 // 不会留下半截 config.json 让下次启动静默丢配置。
                 if let Err(e) = atomic_write(&path, &text) {
-                    eprintln!("[config] 写入失败（配置不持久，应用继续运行）：{e}");
+                    crate::log_warn!("[config] 写入失败（配置不持久，应用继续运行）：{e}");
                 }
             }
-            Err(e) => eprintln!("[config] 序列化失败：{e}"),
+            Err(e) => crate::log_warn!("[config] 序列化失败：{e}"),
         }
     }
 

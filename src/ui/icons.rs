@@ -1,15 +1,30 @@
-//! Lucide 图标集（内联 SVG，MIT 许可）
+//! Lucide 图标集 —— 零 SVG 渲染依赖的运行时光栅化（MIT 许可，字形来自 lucide）
 //!
-//! 原 web 项目用 lucide 动态替换 `<i data-lucide>`，本原生版把常用图标的 SVG
-//! 路径内联进来，用 iced 的 `svg` 控件渲染；颜色通过 `svg::Style.color` 注入
-//! （替换 SVG 里的 `currentColor`），因此同一图标可随主题 / 状态变色。
+//! ## 为什么不用 iced 的 `svg` 控件
 //!
-//! 所有图标均取自 lucide（线性风格、`viewBox 0 0 24 24`、`stroke-width 2`、
-//! round 端点），与原项目视觉保持一致。自然语言名称即 lucide 图标名。
+//! 原 web 项目用 lucide 动态替换 `<i data-lucide>`；原生版初版直接内联 SVG
+//! 源码交给 iced 的 `svg` 控件（resvg 栈）。代价是 `svg` feature 拖进
+//! resvg / usvg 及其字体整形与 unicode 支撑栈（rustybuzz / fontdb /
+//! unicode-bidi 等约 20 个 crate），而图标渲染实际只用到「路径描边」。
+//!
+//! 本模块改为自带的最小 SVG 解析器（仅覆盖 lucide 用到的子集：
+//! `M L H V C S Q T A Z` + `circle / rect / line / polyline / polygon`），
+//! 配合 tiny-skia 光栅化（iced 软件渲染回退本就依赖 tiny-skia，**零新增
+//! 二进制**），直接产出 RGBA 纹理交给 `Image` 控件。颜色仍是运行时参数——
+//! 同一图标随主题 / 强调色 / 悬停态即时变色，行为与旧实现一致。
+//!
+//! - 所有图标取自 lucide（线性风格、`viewBox 0 0 24 24`、`stroke-width 2`、
+//!   round 端点），视觉与旧版保持一致；
+//! - 光栅化按 (图标, 物理尺寸, 颜色) 缓存（2× 超采样，GPU 线性缩放回逻辑
+//!   尺寸），解析每图标只做一次（`OnceLock`）；
+//! - 解析失败一律回退 help-circle，绝不 panic。
 
 use crate::message::Message;
-use iced::widget::svg::{self, Svg};
+use iced::widget::image::{FilterMethod, Handle, Image};
 use iced::{Color, Element, Length};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 /// 各图标的完整 SVG（viewBox 0 0 24 24，线性风格；`dot` 为填充圆点）。
 const ICONS: &[(&str, &str)] = &[
@@ -74,34 +89,726 @@ const ICONS: &[(&str, &str)] = &[
     ("x", r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#),
     ("square", r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#),
     ("copy", r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#),
-    // ── 标题栏专用字形（tb-*）──
-    // tb-restore（还原态叠层）：原始 copy 墨迹偏大（~20 单位），scale(0.65) 收框 +
-    // stroke-width 3.08 补偿（17px 渲染等效 2 单位描边）。当前无引用，暂保留备用。
-    ("tb-restore", r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(12 12) scale(0.65) translate(-12 -12)" stroke-width="3.08"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></g></svg>"#),
+    // tb-restore（还原态叠层，含 <g transform>）自 v0.4.10 起不再内置：
+    // 本模块的解析子集不支持 transform，该字形当前无引用，字形本体在 git
+    // 历史中（需要时引入 transform 支持或改写为预变换坐标再收录）。
 ];
 
 /// 回退图标（未命中名称时）：help-circle 问号圈
 const FALLBACK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>"#;
 
-/// 按名称取图标 SVG 字节；未命中时回退到 help-circle，保证不崩溃。
-fn svg_for(name: &str) -> &'static [u8] {
+/// 按名称取图标 SVG 源码；未命中时回退到 help-circle，保证不崩溃。
+fn svg_for(name: &str) -> &'static str {
     for (n, s) in ICONS {
         if *n == name {
-            return s.as_bytes();
+            return s;
         }
     }
-    FALLBACK.as_bytes()
+    FALLBACK
+}
+
+/* ═════════════════ 解析：SVG 子集 → tiny_skia::Path ═════════════════ */
+
+/// 一个图标的解析产物：几何路径 + 是否填充（dot 圆点是填充，其余为描边）
+struct ParsedIcon {
+    path: Path,
+    filled: bool,
+}
+
+/// 从 SVG 源码解析几何。不支持的元素跳过；整体解析不出路径时返回 None。
+fn parse_icon_svg(svg: &str) -> Option<ParsedIcon> {
+    let filled = svg.contains(r#"fill="currentColor""#);
+    let mut b = PathBuilder::new();
+    let bytes = svg.as_bytes();
+    let mut i = 0;
+    while let Some(tag_start) = find(bytes, i, b'<') {
+        let tag_end = find(bytes, tag_start, b'>')?;
+        let tag = &svg[tag_start + 1..tag_end];
+        let name = tag.split_whitespace().next().unwrap_or("");
+        match name {
+            "path" => {
+                let d = attr(tag, "d")?;
+                parse_path_data(d, &mut b)?;
+            }
+            "circle" => {
+                let cx = attr(tag, "cx")?.parse().ok()?;
+                let cy = attr(tag, "cy")?.parse().ok()?;
+                let r = attr(tag, "r")?.parse().ok()?;
+                push_circle(&mut b, cx, cy, r);
+            }
+            "rect" => {
+                let x = attr(tag, "x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let y = attr(tag, "y").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let w = attr(tag, "width")?.parse().ok()?;
+                let h = attr(tag, "height")?.parse().ok()?;
+                let rx = attr(tag, "rx").and_then(|v| v.parse().ok());
+                let ry = attr(tag, "ry").and_then(|v| v.parse().ok());
+                push_rect(&mut b, x, y, w, h, rx, ry)?;
+            }
+            "line" => {
+                let (x1, y1, x2, y2) = (
+                    attr(tag, "x1")?.parse().ok()?,
+                    attr(tag, "y1")?.parse().ok()?,
+                    attr(tag, "x2")?.parse().ok()?,
+                    attr(tag, "y2")?.parse().ok()?,
+                );
+                b.move_to(x1, y1);
+                b.line_to(x2, y2);
+            }
+            "polyline" | "polygon" => {
+                let pts = attr(tag, "points")?;
+                push_points(&mut b, pts, name == "polygon")?;
+            }
+            _ => {}
+        }
+        i = tag_end + 1;
+    }
+    let path = b.finish()?;
+    Some(ParsedIcon { path, filled })
+}
+
+fn find(hay: &[u8], from: usize, needle: u8) -> Option<usize> {
+    hay[from..].iter().position(|&c| c == needle).map(|p| p + from)
+}
+
+/// 从标签内取属性值（`name="value"`）
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=");
+    let pos = tag.find(&needle)? + needle.len();
+    let rest = &tag[pos..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let end = rest[1..].find(quote)? + 1;
+    Some(&rest[1..end])
+}
+
+/// circle → 4 段三次贝塞尔（kappa = 0.5523）
+fn push_circle(b: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
+    const K: f32 = 0.552_284_7;
+    let k = r * K;
+    b.move_to(cx + r, cy);
+    b.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+    b.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+    b.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+    b.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+    b.close();
+}
+
+/// rect（含可选圆角 rx/ry）→ 路径
+fn push_rect(
+    b: &mut PathBuilder,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rx: Option<f32>,
+    ry: Option<f32>,
+) -> Option<()> {
+    const K: f32 = 0.552_284_7;
+    if w <= 0.0 || h <= 0.0 {
+        return Some(());
+    }
+    // SVG 规范：只给一个时另一个取同值；超出边长一半时钳制
+    let (mut rx, mut ry) = match (rx, ry) {
+        (Some(a), Some(b2)) => (a, b2),
+        (Some(a), None) => (a, a),
+        (None, Some(b2)) => (b2, b2),
+        (None, None) => (0.0, 0.0),
+    };
+    rx = rx.min(w / 2.0).max(0.0);
+    ry = ry.min(h / 2.0).max(0.0);
+    if rx <= 0.0 || ry <= 0.0 {
+        if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            b.push_rect(rect);
+            return Some(());
+        }
+        return None;
+    }
+    let kx = rx * K;
+    let ky = ry * K;
+    let (x2, y2) = (x + w, y + h);
+    b.move_to(x + rx, y);
+    b.line_to(x2 - rx, y);
+    b.cubic_to(x2 - rx + kx, y, x2, y + ry - ky, x2, y + ry);
+    b.line_to(x2, y2 - ry);
+    b.cubic_to(x2, y2 - ry + ky, x2 - rx + kx, y2, x2 - rx, y2);
+    b.line_to(x + rx, y2);
+    b.cubic_to(x + rx - kx, y2, x, y2 - ry + ky, x, y2 - ry);
+    b.line_to(x, y + ry);
+    b.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y);
+    b.close();
+    Some(())
+}
+
+/// polyline / polygon 的 points 列表（数字对，容忍紧凑分隔）
+fn push_points(b: &mut PathBuilder, pts: &str, close: bool) -> Option<()> {
+    let mut p = NumParser::new(pts);
+    let mut first = true;
+    while let (Some(x), Some(y)) = (p.next_number(), p.next_number()) {
+        if first {
+            b.move_to(x, y);
+            first = false;
+        } else {
+            b.line_to(x, y);
+        }
+    }
+    if first {
+        return None;
+    }
+    if close {
+        b.close();
+    }
+    Some(())
+}
+
+/* ═════════════════ 路径数据（d 属性）解析 ═════════════════ */
+
+/// SVG 数字扫描器：容忍空格 / 逗号 / 正负号 / 紧凑小数（`2.5.5`、`.01`）与指数
+struct NumParser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> NumParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s: s.as_bytes(), i: 0 }
+    }
+
+    fn skip_sep(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i] as char).is_ascii_whitespace()
+            || self.i < self.s.len()
+                && self.s[self.i] == b','
+        {
+            self.i += 1;
+        }
+    }
+
+    fn next_number(&mut self) -> Option<f32> {
+        self.skip_sep();
+        let start = self.i;        if self.i < self.s.len() && (self.s[self.i] == b'+' || self.s[self.i] == b'-') {
+            self.i += 1;
+        }
+        let mut seen_digit = false;
+        while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+            self.i += 1;
+            seen_digit = true;
+        }
+        // 小数点（含 `.5` / `2.5.5` 的第二段）
+        if self.i < self.s.len() && self.s[self.i] == b'.' {
+            self.i += 1;
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                self.i += 1;
+                seen_digit = true;
+            }
+        }
+        // 指数
+        if seen_digit
+            && self.i < self.s.len()
+            && (self.s[self.i] == b'e' || self.s[self.i] == b'E')
+        {
+            let save = self.i;
+            self.i += 1;
+            if self.i < self.s.len() && (self.s[self.i] == b'+' || self.s[self.i] == b'-') {
+                self.i += 1;
+            }
+            if self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+            } else {
+                self.i = save; // 不是合法指数，回退（'e' 可能是别的含义）
+            }
+        }
+        if !seen_digit {
+            self.i = start;
+            return None;
+        }
+        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()
+    }
+
+    /// 弧线旗标（large-arc / sweep）：SVG 允许 `011.18` 这类紧凑写法——
+    /// 旗标必须**逐字符**读取（0 或 1），不能当普通数字吞掉后面的坐标
+    fn next_flag(&mut self) -> Option<f32> {
+        self.skip_sep();
+        let c = *self.s.get(self.i)?;
+        if c != b'0' && c != b'1' {
+            return None;
+        }
+        self.i += 1;
+        Some((c - b'0') as f32)
+    }
+}
+
+/// 解析 `d` 属性到 PathBuilder。
+/// 支持全部 SVG path 命令（M L H V C S Q T A Z 及小写相对形式）。
+fn parse_path_data(d: &str, b: &mut PathBuilder) -> Option<()> {
+    let mut p = NumParser::new(d);
+    let mut cur = (0.0f32, 0.0f32);
+    let mut start = (0.0f32, 0.0f32);
+    let mut last_cubic_ctrl: Option<(f32, f32)> = None;
+    let mut last_quad_ctrl: Option<(f32, f32)> = None;
+    let mut prev_cmd: Option<char> = None;
+
+    loop {
+        // 取下一个 token：命令字母，或数字（= 隐式重复上一命令）
+        p.skip_sep();
+        let Some(&c0) = p.s.get(p.i) else { break };
+        let effective: char = if c0.is_ascii_alphabetic() {
+            p.i += 1;
+            c0 as char
+        } else {
+            // 数字 token：按规范重复上一命令——M 之后的后续坐标组是 L
+            //（大小写跟随原 M），Z 之后接数字视为新的绝对 M，其余原样重复
+            match prev_cmd {
+                Some('M') => 'L',
+                Some('m') => 'l',
+                Some('z') | Some('Z') => 'M',
+                Some(c) => c,
+                None => break, // 以数字开头且无前置命令：非法
+            }
+        };
+        let rel = effective.is_lowercase();
+        let cmd_c = effective.to_ascii_uppercase();
+
+        macro_rules! pt {
+            () => {{
+                let x = p.next_number()?;
+                let y = p.next_number()?;
+                (x, y)
+            }};
+        }
+        macro_rules! abs_pt {
+            ($q:expr) => {{
+                if rel {
+                    (cur.0 + $q.0, cur.1 + $q.1)
+                } else {
+                    $q
+                }
+            }};
+        }
+
+        match cmd_c {
+            'M' => {
+                let q = pt!();
+                let q = abs_pt!(q);
+                b.move_to(q.0, q.1);
+                cur = q;
+                start = q;
+            }
+            'L' => {
+                let q = pt!();
+                let q = abs_pt!(q);
+                b.line_to(q.0, q.1);
+                cur = q;
+            }
+            'H' => {
+                let x = p.next_number()?;
+                let x = if rel { cur.0 + x } else { x };
+                b.line_to(x, cur.1);
+                cur.0 = x;
+            }
+            'V' => {
+                let y = p.next_number()?;
+                let y = if rel { cur.1 + y } else { y };
+                b.line_to(cur.0, y);
+                cur.1 = y;
+            }
+            'C' => {
+                let c1 = pt!();
+                let c2 = pt!();
+                let q = pt!();
+                let (c1, c2, q) = (abs_pt!(c1), abs_pt!(c2), abs_pt!(q));
+                b.cubic_to(c1.0, c1.1, c2.0, c2.1, q.0, q.1);
+                last_cubic_ctrl = Some(c2);
+                cur = q;
+            }
+            'S' => {
+                let c2 = pt!();
+                let q = pt!();
+                let (c2, q) = (abs_pt!(c2), abs_pt!(q));
+                // 反射上一个三次控制点
+                let c1 = match last_cubic_ctrl {
+                    Some(pc) => (2.0 * cur.0 - pc.0, 2.0 * cur.1 - pc.1),
+                    None => cur,
+                };
+                b.cubic_to(c1.0, c1.1, c2.0, c2.1, q.0, q.1);
+                last_cubic_ctrl = Some(c2);
+                cur = q;
+            }
+            'Q' => {
+                let c = pt!();
+                let q = pt!();
+                let (c, q) = (abs_pt!(c), abs_pt!(q));
+                b.quad_to(c.0, c.1, q.0, q.1);
+                last_quad_ctrl = Some(c);
+                cur = q;
+            }
+            'T' => {
+                let q = pt!();
+                let q = abs_pt!(q);
+                let c = match last_quad_ctrl {
+                    Some(pc) => (2.0 * cur.0 - pc.0, 2.0 * cur.1 - pc.1),
+                    None => cur,
+                };
+                b.quad_to(c.0, c.1, q.0, q.1);
+                last_quad_ctrl = Some(c);
+                cur = q;
+            }
+            'A' => {
+                let rx = p.next_number()?;
+                let ry = p.next_number()?;
+                let rot = p.next_number()?;
+                let la = p.next_flag()?; // large-arc-flag（逐字符解析）
+                let sf = p.next_flag()?; // sweep-flag（逐字符解析）
+                let q = pt!();
+                let q = abs_pt!(q);
+                let segs = arc_to_cubics(cur, rx, ry, rot, la != 0.0, sf != 0.0, q);
+                for [c1, c2, to] in segs {
+                    b.cubic_to(c1[0], c1[1], c2[0], c2[1], to[0], to[1]);
+                }
+                cur = q;
+            }
+            'Z' => {
+                b.close();
+                cur = start;
+            }
+            _ => return None,
+        }
+
+        // 隐式重复标记：M 后跟多组坐标时后续组按 L 处理（大小写跟随原 M）；
+        // 非曲线命令要清掉平滑反射上下文（S/T 只反射「紧邻」的 C/Q 控制点）
+        prev_cmd = if cmd_c == 'M' {
+            Some(if rel { 'l' } else { 'L' })
+        } else {
+            Some(effective)
+        };
+        match cmd_c {
+            'C' | 'S' | 'Q' | 'T' => {}
+            _ => {
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// SVG 椭圆弧端点参数化 → 三次贝塞尔段（SVG 规范附录 A 的标准算法）。
+/// 每段弧角不超过 90°，控制点按圆弧贝塞尔近似。
+#[allow(clippy::too_many_arguments)]
+fn arc_to_cubics(
+    p0: (f32, f32),
+    mut rx: f32,
+    mut ry: f32,
+    x_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    p1: (f32, f32),
+) -> Vec<[[f32; 2]; 3]> {
+    if rx.abs() < 1e-9 || ry.abs() < 1e-9 || (p0.0 - p1.0).abs() < 1e-9 && (p0.1 - p1.1).abs() < 1e-9
+    {
+        return vec![[[p0.0, p0.1], [p1.0, p1.1], [p1.0, p1.1]]];
+    }
+    rx = rx.abs();
+    ry = ry.abs();
+    let phi = x_rot_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+
+    // 端点 → 中心坐标系
+    let dx2 = (p0.0 - p1.0) / 2.0;
+    let dy2 = (p0.1 - p1.1) / 2.0;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    // 半径过小时按规范放大
+    let lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+
+    let sign = if large_arc != sweep { 1.0 } else { -1.0 };
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let co = if den.abs() < 1e-12 {
+        0.0
+    } else {
+        sign * ((rx * rx * ry * ry - den) / den).max(0.0).sqrt()
+    };
+    let cxp = co * rx * y1p / ry;
+    let cyp = -co * ry * x1p / rx;
+    let cx = cos_phi * cxp - sin_phi * cyp + (p0.0 + p1.0) / 2.0;
+    let cy = sin_phi * cxp + cos_phi * cyp + (p0.1 + p1.1) / 2.0;
+
+    // 初始角与跨度角
+    let ang = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let a = (dot / len).clamp(-1.0, 1.0).acos();
+        if ux * vy - uy * vx < 0.0 {
+            -a
+        } else {
+            a
+        }
+    };
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let mut theta1 = ang(1.0, 0.0, ux, uy);
+    let mut dtheta = ang(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+
+    // 拆分为 ≤90° 的段
+    let n = ((dtheta.abs() / (std::f32::consts::FRAC_PI_2)).ceil() as usize).max(1);
+    let delta = dtheta / n as f32;
+    let t = (4.0 / 3.0) * (delta / 4.0).tan();
+    let mut out = Vec::with_capacity(n);
+    let inv = |x: f32, y: f32| -> (f32, f32) {
+        (
+            cx + rx * (cos_phi * x - sin_phi * y),
+            cy + ry * (sin_phi * x + cos_phi * y),
+        )
+    };
+    let mut th = theta1;
+    let _ = &mut theta1;
+    for _ in 0..n {
+        let th2 = th + delta;
+        // 单位圆上的端点与切向控制点
+        let (c1, c2, to) = {
+            let e1 = (th.cos(), th.sin());
+            let e2 = (th2.cos(), th2.sin());
+            let c1u = (e1.0 - t * e1.1, e1.1 + t * e1.0);
+            let c2u = (e2.0 + t * e2.1, e2.1 - t * e2.0);
+            (inv(c1u.0, c1u.1), inv(c2u.0, c2u.1), inv(e2.0, e2.1))
+        };
+        out.push([
+            [c1.0, c1.1],
+            [c2.0, c2.1],
+            [to.0, to.1],
+        ]);
+        th = th2;
+    }
+    out
+}
+
+/* ═════════════════ 光栅化与缓存 ═════════════════ */
+
+/// 已解析图标的缓存（解析每图标只做一次）
+static PARSED: OnceLock<HashMap<&'static str, Option<ParsedIcon>>> = OnceLock::new();
+
+/// 解析全部图标（一次性；解析失败的记 None，运行时回退 FALLBACK）
+fn parsed_map() -> &'static HashMap<&'static str, Option<ParsedIcon>> {
+    PARSED.get_or_init(|| {
+        ICONS
+            .iter()
+            .map(|(name, _)| (*name, parse_icon_svg(svg_for(name))))
+            .collect()
+    })
+}
+
+/// 纹理缓存键：(图标, 物理像素, 颜色)。主题 / 强调色 / 悬停态变化会自动
+/// 产生新键；条目超限时整体清空（主题切换一次性风暴，代价可忽略）。
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+struct CacheKey {
+    icon: &'static str,
+    phys: u32,
+    color: [u8; 3],
+}
+
+static TEX_CACHE: OnceLock<Mutex<HashMap<CacheKey, Handle>>> = OnceLock::new();
+const TEX_CACHE_CAP: usize = 512;
+
+/// 2× 超采样光栅化：24 单位视口 → phys 物理像素，返回直通 alpha RGBA。
+fn rasterize(icon: &ParsedIcon, phys: u32, color: [u8; 3]) -> Option<Vec<u8>> {
+    if phys == 0 {
+        return None;
+    }
+    let s = phys as f32 / 24.0;
+    let mut pm = Pixmap::new(phys, phys)?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], 255);
+    paint.anti_alias = true;
+    if icon.filled {
+        pm.fill_path(
+            &icon.path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(s, s),
+            None,
+        );
+    } else {
+        let stroke = Stroke {
+            width: 2.0 * s,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        // tiny-skia 的 stroke() 不带变换参数：先把路径缩放到设备坐标再描边
+        let scaled = icon.path.clone().transform(Transform::from_scale(s, s))?;
+        let stroked = scaled.stroke(&stroke, 1.0)?;
+        pm.fill_path(&stroked, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    // tiny-skia 产出预乘 alpha，iced 的 Handle 需要直通 alpha → 反预乘
+    let data = pm.data();
+    let mut out = Vec::with_capacity(data.len());
+    for px in data.chunks_exact(4) {
+        let a = px[3] as u16;
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            for c in &px[..3] {
+                // 反预乘（四舍五入）；checked_div 仅为满足 lint，此处 a 必 > 0
+                let v = ((*c as u16) * 255 + a / 2).checked_div(a).unwrap_or(255);
+                out.push(v.min(255) as u8);
+            }
+            out.push(px[3]);
+        }
+    }
+    Some(out)
 }
 
 /// 渲染一个 lucide 图标。
 ///
 /// * `name`  —— 见 [`ICONS`] 的图标名（即 lucide 图标名）
-/// * `size`  —— 显示尺寸（px，正方形）；原字形多大就传多大，保证视觉尺寸一致
-/// * `color` —— 描边 / 填充色，通过 `svg::Style.color` 注入替换 `currentColor`
+/// * `size`  —— 显示尺寸（逻辑 px，正方形）；原字形多大就传多大
+/// * `color` —— 描边 / 填充色，随主题 / 状态即时生效
 pub fn icon<'a>(name: &'static str, size: f32, color: Color) -> Element<'a, Message> {
-    Svg::new(svg::Handle::from_memory(svg_for(name)))
+    // 2× 超采样：GPU 线性缩放回逻辑尺寸，1x~2.5x DPI 下均清晰
+    let phys = ((size * 2.0).round() as u32).max(4);
+    let rgb = [
+        (color.r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color.g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color.b * 255.0).round().clamp(0.0, 255.0) as u8,
+    ];
+    let key = CacheKey {
+        icon: if ICONS.iter().any(|(n, _)| *n == name) {
+            name
+        } else {
+            "help-circle" // 未知名回退，保证键名命中缓存
+        },
+        phys,
+        color: rgb,
+    };
+    let cache = TEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= TEX_CACHE_CAP {
+        map.clear();
+    }
+    let handle = if let Some(h) = map.get(&key) {
+        h.clone()
+    } else {
+        let parsed = parsed_map()
+            .get(&key.icon)
+            .and_then(|o| o.as_ref())
+            .or_else(|| parsed_map().get("help-circle").and_then(|o| o.as_ref()));
+        let h = match parsed.and_then(|p| rasterize(p, key.phys, key.color)) {
+            Some(bytes) => Handle::from_rgba(key.phys, key.phys, bytes),
+            None => Handle::from_rgba(1, 1, vec![0, 0, 0, 0]), // 兜底空白，不崩溃
+        };
+        map.insert(key, h.clone());
+        h
+    };
+    drop(map);
+    Image::new(handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .style(move |_t, _s| svg::Style { color: Some(color) })
+        .filter_method(FilterMethod::Linear) // 2× 纹理 → 逻辑尺寸的双线性缩放
         .into()
+}
+
+/* ═════════════════ 测试 ═════════════════ */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 全部内置图标必须能解析出几何路径（dot 之外都是描边）
+    #[test]
+    fn all_builtin_icons_parse() {
+        for (name, _) in ICONS {
+            let parsed = parse_icon_svg(svg_for(name));
+            assert!(
+                parsed.is_some(),
+                "图标 {name} 解析失败——SVG 用到了解析子集之外的语法"
+            );
+            assert_eq!(parsed.unwrap().filled, *name == "dot");
+        }
+    }
+
+    /// 未知名回退到 help-circle，不 panic
+    #[test]
+    fn unknown_name_falls_back() {
+        assert_eq!(svg_for("__nope__"), FALLBACK);
+        assert!(parse_icon_svg(svg_for("__nope__")).is_some());
+    }
+
+    /// 光栅化产物必须是合法 RGBA（直通 alpha：任意通道 ≤ alpha）
+    #[test]
+    fn rasterize_produces_straight_alpha() {
+        let parsed = parse_icon_svg(svg_for("home")).unwrap();
+        let bytes = rasterize(&parsed, 48, [255, 0, 0]).expect("光栅化失败");
+        assert_eq!(bytes.len(), 48 * 48 * 4);
+        let opaque = bytes.chunks_exact(4).filter(|px| px[3] == 255).count();
+        assert!(opaque > 30, "home 图标应有可见实心笔迹，实际全不透明像素 {opaque}");
+        for px in bytes.chunks_exact(4) {
+            // 直通 alpha 的不变量：透明像素全零（实心通道不受 alpha 钳制，
+            // 如半透明红色 (255,0,0,128) 的 R > A 是合法的）
+            if px[3] == 0 {
+                assert!(px[0] == 0 && px[1] == 0 && px[2] == 0);
+            }
+        }
+    }
+
+    /// 生成对比检视图：全部图标在亮 / 暗两色底上各排一版。
+    /// 产物写到 target/icon-contact-sheet.png，人工目检用（不参与断言）。
+    #[test]
+    fn generate_contact_sheet_for_manual_review() {
+        let names: Vec<&str> = ICONS.iter().map(|(n, _)| *n).collect();
+        let cell = 40usize;
+        let cols = 8;
+        let rows = names.len().div_ceil(cols);
+        for (label, bg, fg) in [
+            ("light", [255u8, 255, 255, 255], [31u8, 41, 55, 255]),
+            ("dark", [17u8, 24, 39, 255], [229u8, 231, 235, 255]),
+        ] {
+            let mut img = image::RgbaImage::from_pixel(
+                (cols * cell) as u32,
+                (rows * cell) as u32,
+                image::Rgba(bg),
+            );
+            for (idx, name) in names.iter().enumerate() {
+                let Some(parsed) = parse_icon_svg(svg_for(name)) else { continue };
+                let rgb = [fg[0], fg[1], fg[2]];
+                let Some(bytes) = rasterize(&parsed, 32, rgb) else { continue };
+                let ox = (idx % cols) * cell + (cell - 32) / 2;
+                let oy = (idx / cols) * cell + (cell - 32) / 2;
+                for y in 0..32 {
+                    for x in 0..32 {
+                        let src = (y * 32 + x) * 4;
+                        let a = bytes[src + 3] as u32;
+                        // 简单 alpha 合成到背景上
+                        let px = img.get_pixel_mut((ox + x) as u32, (oy + y) as u32);
+                        for c in 0..3 {
+                            px.0[c] = ((bytes[src + c] as u32 * a
+                                + px.0[c] as u32 * (255 - a))
+                                / 255) as u8;
+                        }
+                    }
+                }
+            }
+            let out = format!(
+                "{}\\icon-contact-sheet-{label}.png",
+                std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| "target".into())
+            );
+            img.save(&out).expect("检视图应可写出");
+            println!("检视图: {}", std::fs::canonicalize(&out).unwrap().display());
+        }
+    }
 }

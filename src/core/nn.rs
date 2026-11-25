@@ -29,6 +29,7 @@
 
 use ort::session::Session;
 use std::collections::HashMap;
+use std::io::{Read as _, Seek as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -153,31 +154,257 @@ fn parse_input_size_from_stem(stem: &str) -> Option<usize> {
     (64..=2048).contains(&n).then_some(n)
 }
 
-/// 从 ONNX 模型元数据中读取输入张量的空间维度（H/W）。
+/// 从 ONNX 模型元数据中读取输入张量的空间维度（H/W）——流式解析 protobuf 头。
 ///
-/// 抠图模型通常输入为 [1,3,H,W] 或 [1,C,H,W]，取最后两维。
-/// 如果维度是动态的（-1），则返回 None。
+/// ort 2.x 没有「只读元数据」的轻量 API，`commit_from_file` 会**完整加载权重**
+/// （490MB 模型可达 10s+）。其实输入维度只记录在文件头的 protobuf 结构里，
+/// 与权重字节完全无关，路径是：
+///
+/// ```text
+/// ModelProto.graph(7) → GraphProto.input(11) → ValueInfoProto.type(2)
+///   → TypeProto.tensor_type(1) → Tensor.shape(2) → dim(1) → dim_value(1)
+/// ```
+///
+/// 这里用一个最小 protobuf 游走器只走这条路径：顶层与 GraphProto 级的
+/// 大字段（initializer / node 等）经 seek 直接跳过（O(1)，不读字节），
+/// 任意大小的模型都在毫秒级出结果；维度动态（dim_param 而非 dim_value）
+/// 或结构不合预期时返回 None，由调用方回退文件名解析 / 默认 512。
 fn read_input_size_from_onnx(path: &PathBuf) -> Option<usize> {
-    // 确保 DLL 路径已设置（扫描阶段可能还没调用过 get_session）
-    ensure_dylib_path();
-    // 注意：ort 2.x 没有「只读元数据」的轻量 API，commit_from_file 会**完整
-    // 加载权重**（490MB 模型可达 10s+）。因此调用它的 scan() 必须跑在后台
-    // 线程（见 WorkMessage::RescanModels），不能在 UI 线程同步调用。
-    let mut builder = Session::builder().ok()?;
-    let session = builder.commit_from_file(path).ok()?;
-    let inputs = session.inputs();
-    let first = inputs.first()?;
-    // ort 2.x: Outlet.dtype() 返回 &ValueType，ValueType::Tensor 有 shape 字段
-    let shape = match first.dtype() {
-        ort::value::ValueType::Tensor { shape, .. } => shape,
-        _ => return None,
-    };
-    // 期望 [1,3,H,W] 或 [1,C,H,W]，取最后两维
-    if shape.len() >= 4 {
-        let h = shape[shape.len() - 2];
-        let w = shape[shape.len() - 1];
+    let mut file = std::fs::File::open(path).ok()?;
+    parse_model_input_hw(&mut file)
+}
+
+/* ── 最小 protobuf 游走器（只覆盖 ONNX 输入维度路径，非通用库） ── */
+
+/// 从流中读一个 varint
+fn pb_varint_stream(file: &mut std::fs::File) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let mut b = [0u8; 1];
+        file.read_exact(&mut b).ok()?;
+        v |= ((b[0] & 0x7f) as u64) << shift;
+        if b[0] & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// 从流中读字段头，返回 (field_number, wire_type)，游标停在 payload 之前
+fn pb_read_tag(file: &mut std::fs::File) -> Option<(u32, u8)> {
+    let tag = pb_varint_stream(file)?;
+    Some(((tag >> 3) as u32, (tag & 7) as u8))
+}
+
+/// 从流中跳过一个字段，返回跳过后的绝对位置
+fn pb_skip_field_stream(file: &mut std::fs::File, wire: u8) -> Option<u64> {
+    match wire {
+        0 => {
+            pb_varint_stream(file)?;
+            file.stream_position().ok()
+        }
+        1 => file.seek(std::io::SeekFrom::Current(8)).ok(),
+        5 => file.seek(std::io::SeekFrom::Current(4)).ok(),
+        2 => {
+            let len = pb_varint_stream(file)?;
+            let cur = file.stream_position().ok()?;
+            cur.checked_add(len)
+        }
+        // 3/4 是已废弃的 group 编码，ONNX 不使用，防御性拒绝
+        _ => None,
+    }
+}
+
+/// 遍历 ModelProto 顶层字段，找到 graph(7) 后进入 GraphProto 解析
+fn parse_model_input_hw(file: &mut std::fs::File) -> Option<usize> {
+    let mut pos = 0u64;
+    loop {
+        file.seek(std::io::SeekFrom::Start(pos)).ok()?;
+        let (field, wire) = pb_read_tag(file)?;
+        if (field, wire) == (7, 2) {
+            let len = pb_varint_stream(file)?;
+            let start = file.stream_position().ok()?;
+            let end = start.checked_add(len)?;
+            return parse_graph_input_hw(file, start, end);
+        }
+        pos = pb_skip_field_stream(file, wire)?;
+    }
+}
+
+/// 遍历 GraphProto 字段：input(11) 读入内存解析，initializer/node 等
+/// 大字段只跳过不读（这正是避免全量加载权重的关键）
+fn parse_graph_input_hw(file: &mut std::fs::File, start: u64, end: u64) -> Option<usize> {
+    let mut pos = start;
+    while pos < end {
+        file.seek(std::io::SeekFrom::Start(pos)).ok()?;
+        let (field, wire) = pb_read_tag(file)?;
+        if (field, wire) == (11, 2) {
+            let len = pb_varint_stream(file)?;
+            let payload_start = file.stream_position().ok()?;
+            let payload_end = payload_start.checked_add(len)?;
+            if payload_end > end {
+                return None;
+            }
+            // ValueInfoProto 只含名字与类型描述，KB 级；异常大的直接放弃
+            if len <= 1_048_576 {
+                let mut buf = vec![0u8; len as usize];
+                file.read_exact(&mut buf).ok()?;
+                if let Some(hw) = parse_value_info(&buf) {
+                    return Some(hw);
+                }
+            }
+            pos = payload_end; // 该 input 解析不出边长（动态维度），试下一个 input
+        } else {
+            pos = pb_skip_field_stream(file, wire)?;
+            if pos > end {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// 切片级字段值（内部各层子消息都很小，直接在内存切片上遍历）
+#[derive(Debug)]
+enum PbVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed64,
+    Fixed32,
+}
+
+struct PbIter<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PbIter<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    /// 返回 (field_number, value)；None = 结束或结构非法
+    fn next(&mut self) -> Option<(u32, PbVal<'a>)> {
+        let tag = pb_varint(self.buf, &mut self.pos)?;
+        let field = (tag >> 3) as u32;
+        match tag & 7 {
+            0 => Some((field, PbVal::Varint(pb_varint(self.buf, &mut self.pos)?))),
+            1 => {
+                self.pos = self.pos.checked_add(8)?;
+                Some((field, PbVal::Fixed64))
+            }
+            2 => {
+                let len = pb_varint(self.buf, &mut self.pos)? as usize;
+                let end = self.pos.checked_add(len)?;
+                if end > self.buf.len() {
+                    return None;
+                }
+                let bytes = &self.buf[self.pos..end];
+                self.pos = end;
+                Some((field, PbVal::Bytes(bytes)))
+            }
+            5 => {
+                self.pos = self.pos.checked_add(4)?;
+                Some((field, PbVal::Fixed32))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// ValueInfoProto：field 1 = name，field 2 = type（只关心 type）
+fn parse_value_info(buf: &[u8]) -> Option<usize> {
+    let mut p = PbIter::new(buf);
+    while let Some((field, val)) = p.next() {
+        if field == 2 {
+            if let PbVal::Bytes(t) = val {
+                return parse_type(t);
+            }
+        }
+    }
+    None
+}
+
+/// TypeProto：field 1 = tensor_type
+fn parse_type(buf: &[u8]) -> Option<usize> {
+    let mut p = PbIter::new(buf);
+    while let Some((field, val)) = p.next() {
+        if field == 1 {
+            if let PbVal::Bytes(t) = val {
+                return parse_tensor(t);
+            }
+        }
+    }
+    None
+}
+
+/// Tensor：field 1 = elem_type（忽略），field 2 = shape
+fn parse_tensor(buf: &[u8]) -> Option<usize> {
+    let mut p = PbIter::new(buf);
+    let mut dims: Option<Vec<u64>> = None;
+    while let Some((field, val)) = p.next() {
+        if field == 2 {
+            if let PbVal::Bytes(s) = val {
+                dims = Some(parse_shape(s));
+            }
+        }
+    }
+    let dims = dims?;
+    // 期望 [N, C, H, W]（抠图模型固定 [1,3,S,S]），取最后两维
+    if dims.len() >= 4 {
+        let h = dims[dims.len() - 2];
+        let w = dims[dims.len() - 1];
         if h > 0 && h == w && (64..=2048).contains(&h) {
             return Some(h as usize);
+        }
+    }
+    None
+}
+
+/// TensorShapeProto：field 1 = dim（repeated）
+fn parse_shape(buf: &[u8]) -> Vec<u64> {
+    let mut p = PbIter::new(buf);
+    let mut out = Vec::new();
+    while let Some((field, val)) = p.next() {
+        if field == 1 {
+            if let PbVal::Bytes(d) = val {
+                if let Some(v) = parse_dim(d) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Dimension：field 1 = dim_value（int64）；动态维度只有 dim_param（field 2）→ None
+fn parse_dim(buf: &[u8]) -> Option<u64> {
+    let mut p = PbIter::new(buf);
+    while let Some((field, val)) = p.next() {
+        if field == 1 {
+            if let PbVal::Varint(v) = val {
+                return Some(v);
+            }
         }
     }
     None
@@ -460,41 +687,14 @@ fn fill_mask_row(
 
 /* ═════════════════ 会话管理 ═════════════════ */
 
-/// nn 诊断日志：stderr + 文件镜像。
+/// nn 诊断日志：统一走 core::logging（stderr 镜像 + app.log 落盘）。
 ///
 /// release 安装包没有控制台，`eprintln!` 全部不可见——排查「分发包内
-/// 模型加载/推理失败」时拿不到任何现场。这里镜像写入
-/// `%LOCALAPPDATA%\yiming\cocole-iced\logs\nn.log`（>1MB 自动截断），
+/// 模型加载/推理失败」时拿不到任何现场。日志统一写入
+/// `%LOCALAPPDATA%\yiming\cocole-iced\data\logs\app.log`（>1MB 滚动为 .old），
 /// 用户报障时让 TA 把这个文件发来即可定位。
 pub fn nn_log(msg: &str) {
-    eprintln!("[nn] {msg}");
-    static LOG_FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::path::PathBuf>>> =
-        std::sync::OnceLock::new();
-    let path = LOG_FILE.get_or_init(|| {
-        directories::ProjectDirs::from("cn", "yiming", "cocole-iced").map(|d| {
-            let dir = d.data_local_dir().join("logs");
-            let _ = std::fs::create_dir_all(&dir);
-            std::sync::Mutex::new(dir.join("nn.log"))
-        })
-    });
-    let Some(Ok(path)) = path.as_ref().map(|m| m.lock().map(|p| p.clone())) else {
-        return;
-    };
-    // 简单滚动：超过 1MB 直接重写，避免无限增长
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 1_048_576 {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let line = format!("[{ts}] [nn] {msg}\n");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        use std::io::Write as _;
-        let _ = f.write_all(line.as_bytes());
-    }
+    crate::log_info!("[nn] {msg}");
 }
 
 /// 会话缓存：模型加载要 10~15 秒（490MB），同一模型不该反复加载。
@@ -1252,8 +1452,12 @@ fn short_net_err(err: &str) -> String {
 /// 下载单个模型（阻塞式，调用方须放到后台线程）。
 ///
 /// 流程：目标已存在 → 直接返回 AlreadyExists（不覆盖用户文件）；
-/// 否则流式下载到 `models/<file>.part` → SHA-256 校验（清单提供时）→
-/// 原子改名到 `models/<file>`。取消令牌置位时清理 `.part` 半成品。
+/// 否则流式下载到 `models/<file>.<唯一后缀>.part` → SHA-256 校验（清单提供时）→
+/// 原子改名到 `models/<file>`。取消令牌置位时清理临时文件。
+///
+/// 临时文件名带进程号 + 时间戳而非固定 `.part`：固定名在「上次中断留下只读/被占用
+/// 的残留」或「两个实例并发下载同一模型」时会因共享冲突导致 `File::create` 报
+/// `os error 5（拒绝访问）`；唯一后缀让每次下载都新建文件，互不干扰。
 ///
 /// `cancel` 传入的 AtomicBool 置位后线程在下一个 64KB 块边界退出。
 pub fn download_model_blocking(
@@ -1279,8 +1483,11 @@ pub fn download_model_blocking(
     if let Err(e) = std::fs::create_dir_all(dest_dir) {
         return DownloadOutcome::Failed(trf("无法创建模型目录：{}", &[&e.to_string()]));
     }
-    let part = dest_dir.join(format!("{}.part", model.file));
-    let _ = std::fs::remove_file(&part); // 清理上次中断的残留
+
+    // 清理历史固定名残留（旧版本留下的 `<file>.part`）。失败无所谓：
+    // 新下载已改用唯一名，旧残留不再被复用，留着只占磁盘，不阻塞下载。
+    let legacy_part = dest_dir.join(format!("{}.part", model.file));
+    let _ = std::fs::remove_file(&legacy_part);
 
     let mut urls = vec![model.url.clone()];
     urls.extend(model.mirrors.iter().cloned());
@@ -1288,10 +1495,11 @@ pub fn download_model_blocking(
 
     for url in &urls {
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&part);
             return DownloadOutcome::Cancelled;
         }
-        let resp = match ureq::get(url).call() {
+        // 带读超时的下载 Agent（与自更新共用）：连接 15s / 单次读 30s，
+        // 镜像 stall 时报错换源而不是无限挂起
+        let resp = match crate::core::updater::download_agent().get(url).call() {
             Ok(r) => r,
             Err(e) => {
                 last_err = short_net_err(&e.to_string());
@@ -1300,10 +1508,12 @@ pub fn download_model_blocking(
         };
         let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
+        // 每个镜像源用独立的唯一临时文件（同一轮下载内也互不复用）
+        let part = unique_part_path(dest_dir, &model.file);
         let file = match std::fs::File::create(&part) {
             Ok(f) => f,
             Err(e) => {
-                last_err = trf("无法创建下载文件：{}", &[&e.to_string()]);
+                last_err = trf("无法创建下载文件（目录不可写或被其他程序占用）：{}", &[&e.to_string()]);
                 continue;
             }
         };
@@ -1358,7 +1568,7 @@ pub fn download_model_blocking(
             }
         }
 
-        // 原子改名：.part → 正式文件名（同一目录内 rename 是原子的）
+        // 原子改名：临时文件 → 正式文件名（同一目录内 rename 是原子的）
         if let Err(e) = std::fs::rename(&part, &dest) {
             let _ = std::fs::remove_file(&part);
             return DownloadOutcome::Failed(trf("保存模型失败：{}", &[&e.to_string()]));
@@ -1367,8 +1577,23 @@ pub fn download_model_blocking(
         return DownloadOutcome::Done { file: model.file.clone() };
     }
 
-    let _ = std::fs::remove_file(&part);
     DownloadOutcome::Failed(if last_err.is_empty() { tr("无可用下载源").to_string() } else { last_err })
+}
+
+/// 生成唯一的临时下载文件名：`<file>.<pid>-<纳秒>.<序号>.part`。
+///
+/// 用进程号区分并发实例、用纳秒时间戳区分同进程内多次重试、用自增序号
+/// 区分同一轮里的不同镜像源，避免任何形式的文件名碰撞。
+fn unique_part_path(dir: &std::path::Path, file: &str) -> std::path::PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    dir.join(format!("{file}.{pid}-{nanos}-{seq}.part"))
 }
 
 /* ═════════════════ 冒烟测试（cargo test --offline） ═════════════════ */
@@ -1389,6 +1614,22 @@ mod tests {
         assert!(!valid_model_file("model.exe"));
         assert!(!valid_model_file(""));
         assert!(!valid_model_file(".onnx"));
+    }
+
+    /// 临时下载文件名必须唯一（并发/重试不会撞名，从根上避免 os error 5）、
+    /// 落在目标目录内、且以 `.part` 结尾（保证扫描时被当残留跳过）。
+    #[test]
+    fn download_unique_part_path_is_unique_and_scoped() {
+        let dir = std::path::Path::new("/tmp/models");
+        let a = unique_part_path(dir, "BEN2_Base.onnx");
+        let b = unique_part_path(dir, "BEN2_Base.onnx");
+        assert_ne!(a, b, "两次调用必须得到不同文件名");
+        for p in [&a, &b] {
+            assert_eq!(p.parent(), Some(dir), "临时文件必须落在目标目录内");
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap();
+            assert!(name.starts_with("BEN2_Base.onnx."), "应保留原文件名前缀：{name}");
+            assert!(name.ends_with(".part"), "扫描逻辑靠 .part 后缀识别残留：{name}");
+        }
     }
 
     /// 模型下载：内置清单可解析、且每条都是合法文件名。
@@ -1580,6 +1821,28 @@ mod tests {
     /// 白底 + 中央黑色方块 → 跑 U²-NetP（4.4MB，CPU 数秒）。
     /// 断言：扫描发现模型、DLL 加载成功、推理产出有效蒙版（0/255 两态都有，
     /// 且方块中心的 alpha 显著高于角落）。
+    /// ONNX 头部 protobuf 解析器必须读出仓库内置权重的真实输入边长：
+    /// modnet=512 / u2netp=320 / yunet=640（实测均为固定维度）。
+    /// 这是「扫描不再全量加载权重」的精度回归——解析错会直接选错输入边长。
+    #[test]
+    fn onnx_header_parser_matches_builtin_spec() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let read = |f: &str| read_input_size_from_onnx(&dir.join(f));
+        assert_eq!(read("modnet.onnx"), Some(512));
+        assert_eq!(read("u2netp.onnx"), Some(320));
+        assert_eq!(read("face_detection_yunet_2023mar.onnx"), Some(640));
+    }
+
+    /// 文件不存在 / 非 ONNX 内容必须返回 None 而不是 panic
+    #[test]
+    fn onnx_header_parser_is_fault_tolerant() {
+        assert_eq!(read_input_size_from_onnx(&PathBuf::from("models/__no_such__.onnx")), None);
+        let junk = std::env::temp_dir().join(format!("cocole-junk-{}.bin", std::process::id()));
+        std::fs::write(&junk, b"not a protobuf").unwrap();
+        assert_eq!(read_input_size_from_onnx(&junk), None);
+        let _ = std::fs::remove_file(&junk);
+    }
+
     #[test]
     fn smoke_u2netp() {
         let (dir, models) = scan(None);

@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod hotkey;
 pub mod idphoto;
 pub mod image;
+pub mod logging;
 pub mod matting;
 pub mod nn;
 pub mod notify;
