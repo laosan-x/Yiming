@@ -2285,6 +2285,20 @@ mod tests {
     use crate::app::{IdQueueItem, QueueStatus};
     use std::path::{Path, PathBuf};
 
+    /// 防睡眠守卫：创建 / 嵌套 / 释放都不得 panic（API 失败被吞掉，行为
+    /// 退化为「不防睡眠」而不是崩溃）。真正的系统级效果需管理员执行
+    /// `powercfg /requests` 观察，见 README 或手动验证清单。
+    #[cfg(windows)]
+    #[test]
+    fn keep_awake_guard_roundtrip() {
+        let g = KeepAwakeGuard::new();
+        let g2 = KeepAwakeGuard::new(); // 嵌套场景不冲突
+        drop(g2);
+        drop(g);
+        let g3 = KeepAwakeGuard::new(); // 释放后可再次进入
+        drop(g3);
+    }
+
     fn item(p: &str) -> IdQueueItem {
         IdQueueItem {
             path: PathBuf::from(p),

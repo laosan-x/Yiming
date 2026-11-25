@@ -1833,6 +1833,24 @@ mod tests {
         assert_eq!(read("face_detection_yunet_2023mar.onnx"), Some(640));
     }
 
+    /// 回归：扫描链路（启动已后台化，这里是它结果正确性的直接防线）——
+    /// 内置模型齐全、输入边长与头部解析/builtin_spec 一致、排序按体积降序。
+    #[test]
+    fn scan_discovers_builtin_models_with_correct_sizes() {
+        let (dir, models) = scan(None);
+        assert!(dir.is_some(), "仓库内置 models/ 目录应被定位");
+        let by_file: std::collections::HashMap<&str, usize> =
+            models.iter().map(|m| (m.file.as_str(), m.input_size)).collect();
+        assert_eq!(by_file.get("modnet.onnx"), Some(&512));
+        assert_eq!(by_file.get("u2netp.onnx"), Some(&320));
+        assert_eq!(by_file.get("face_detection_yunet_2023mar.onnx"), Some(&640));
+        // 排序：大模型在前
+        let sizes: Vec<f64> = models.iter().map(|m| m.size_mb).collect();
+        let mut sorted = sizes.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(sizes, sorted);
+    }
+
     /// 文件不存在 / 非 ONNX 内容必须返回 None 而不是 panic
     #[test]
     fn onnx_header_parser_is_fault_tolerant() {
