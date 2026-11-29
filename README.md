@@ -82,7 +82,7 @@
 
 前往 [**Releases**](https://github.com/laosan-x/Yiming/releases) 下载最新安装包：
 
-- `cocole-iced-v0.5.0-setup.exe` —— NSIS 安装器，双击安装（内置 3 个轻量模型：YuNet 人脸检测 / MODNet / U²-NetP，约 40 MB）
+- `cocole-iced-v0.5.1-setup.exe` —— NSIS 安装器，双击安装（内置 3 个轻量模型：YuNet 人脸检测 / MODNet / U²-NetP，约 40 MB）
 
 > **大模型按需加载**：高精度模型（BEN2 213 MB / BiRefNet 1024 490 MB / InSPyReNet 190 MB）不随安装包分发。
 > 打开应用 → **设置 → 模型插件 → 模型下载**，一键下载对应模型，完成后自动加入可选列表（走 ModelScope 国内直连 + SHA-256 强校验）。
