@@ -386,10 +386,10 @@ pub fn modal(app: &App) -> Element<'_, Message> {
     // 金额提示：自定义优先，其次选中的档位（引导到渠道页输入）
     let custom = app.sponsor_custom.trim().parse::<f32>().ok();
     let hint = if let Some(v) = custom.filter(|v| *v > 0.0) {
-        trf("在爱发电 / Ko-fi 输入 {} 即可，金额不限，随心就好。", &[&fmt_amount(v)])
+        trf("在爱发电输入 {} 即可，金额不限，随心就好。", &[&fmt_amount(v)])
     } else {
         trf(
-            "在爱发电 / Ko-fi 输入 {} 即可，金额不限，随心就好。",
+            "在爱发电输入 {} 即可，金额不限，随心就好。",
             &[&fmt_amount(app.sponsor_amount)],
         )
     };

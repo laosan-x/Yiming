@@ -485,15 +485,18 @@ fn correct_size_once<M: 'static>(app: &mut App, scale: f32) -> Task<M> {
 ///
 /// 查询窗口所在显示器的逻辑尺寸（由 winit 按该显示器缩放换算，口径与
 /// `Position::SpecificWith` 一致），回传后在 `MonitorSizeFetched` 里用
-/// `center_position` 算出坐标并 `move_to`。在窗口尺寸变化 / 缩放变化时
-/// 调用，保证窗口始终居中且不越界。最大化状态由消息处理侧跳过。
-fn recenter_window(app: &App) -> Task<Message> {
+/// `center_position` 算出坐标并 `move_to`。
+///
+/// `clamp_only`：钳制模式 —— 窗口能装进显示器时**不移动**（用户拖拽缩放
+/// 期间不得抢位置），装不下时才强制居中（DPI 校正 / 小屏兜底语义）。
+/// `false` = 无条件居中（启动 / 跨屏 / DPI 变化）。
+fn recenter_window(app: &App, clamp_only: bool) -> Task<Message> {
     let Some(id) = app.win_id else {
         return Task::none();
     };
     let (w, h) = (app.win_w, app.win_h);
     window::monitor_size(id).map(move |monitor| {
-        Message::MonitorSizeFetched(monitor.map(|size| (w, h, size)))
+        Message::MonitorSizeFetched(monitor.map(|size| (w, h, size, clamp_only)))
     })
 }
 
@@ -533,6 +536,10 @@ pub struct App {
     pub scale_factor: f32,
     /// 持久化配置（写系统配置目录的 JSON）
     pub config: Config,
+    /// 配置防抖落盘（persist_soon）：有未写盘的修改 / 最新请求序号。
+    /// 滑块 tick 只标脏，静止 600ms 后由 PersistFlush 补写一次
+    pub persist_dirty: bool,
+    pub persist_seq: u64,
     /// 提示条队列（旧的在最上，最多 3 条）
     pub toasts: Vec<Toast>,
     toast_seq: u64,
@@ -542,6 +549,9 @@ pub struct App {
 
     /* ── 证件照 ── */
     pub id: IdState,
+
+    /// 抠图进度浮层动画帧（SpinnerTick 推进，约 20fps；仅推理期间订阅激活）
+    pub matte_anim: f32,
 
     /* ─ 设置页 ── */
     pub settings_panel: usize,
@@ -1154,6 +1164,7 @@ impl App {
             nav_collapsed: config.nav_collapsed,
             win_w: 1440.0,
             win_h: 900.0,
+            matte_anim: 0.0,
             scale_factor: get_system_dpi() / 96.0,
             work: WorkState {
                 params: config.params.clone(),
@@ -1194,6 +1205,8 @@ impl App {
             system_dpi: get_system_dpi(),
             dpi_detected: Some(true),
             config,
+            persist_dirty: false,
+            persist_seq: 0,
             toasts: Vec::new(),
             toast_seq: 0,
             cpu_text: sys_text::cpu(),
@@ -1268,6 +1281,17 @@ impl App {
             if let Ok(t) = v.parse::<f32>() {
                 app.work.compare_at = t.clamp(0.0, 1.0);
             }
+        }
+        // COCOLE_DEBUG_OVERLAY=1：启动即置 work.busy，让工作台画布区的
+        // 抠图进度浮层常驻显示（验证 logo 环形进度 / 呼吸动画渲染，无需真实推理）。
+        // =2：证件照页同款 —— 置 id.busy 并落到证件照页，覆盖「单张选择照片
+        // 首张处理中、队列仍为空」的空状态分支（该分支同样叠画布区浮层）。
+        if std::env::var("COCOLE_DEBUG_OVERLAY").as_deref() == Ok("1") {
+            app.work.busy = true;
+        }
+        if std::env::var("COCOLE_DEBUG_OVERLAY").as_deref() == Ok("2") {
+            app.id.busy = true;
+            app.page = Page::IdPhoto;
         }
         // COCOLE_DEBUG_BATCH=<dir> 启动时把目录内图片加入批量队列并生成缩略图。
         // iced 自绘控件无法从外部脚本驱动「添加」文件对话框，截图验证只能靠它
@@ -1457,6 +1481,19 @@ impl App {
             return Task::none();
         }
         Task::batch(ids.into_iter().map(toast_timer))
+    }
+
+    /// 高频修改（滑块 tick / 拖动）的防抖落盘：只标脏 + 600ms 静止后补写。
+    /// 期间再次修改会自增 seq 使旧定时器作废（PersistFlush 里按 seq 丢弃），
+    /// 连续拖动整段只写盘一次；离散操作（点选/开关）仍走 [`Self::persist`]。
+    pub fn persist_soon(&mut self) -> Task<Message> {
+        self.persist_dirty = true;
+        self.persist_seq += 1;
+        let seq = self.persist_seq;
+        Task::perform(
+            tokio::time::sleep(std::time::Duration::from_millis(600)),
+            move |_| Message::PersistFlush(seq),
+        )
     }
 
     /// 参数写回配置并落盘
@@ -1687,9 +1724,11 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
             };
             // 圆角 / 阴影尚未恢复成功时随 resize 重试（窗口早期可能尚未就绪）
             let frame = fix_window_frame(app);
-            // 响应式居中：尺寸变化后重新居中（含最小化还原、DPI 校正 resize）。
-            // 用 monitor_size 回传的真实显示器尺寸，避免早期 DPI 探测偏差。
-            let recenter = recenter_window(app);
+            // 钳制模式：装得进显示器就不动位置。用户拖拽缩放（含边缘热区）
+            // 时每次 resize 都强制居中会与拖拽打架——窗口被持续拉回屏幕中心
+            // （app.log 曾记录一次拖拽连续数十次「窗口重居中」，尺寸逐帧收缩）。
+            // 只有尺寸超出显示器（DPI 校正 / 小屏兜底）时才居中。
+            let recenter = recenter_window(app, true);
             Task::batch([maximize, frame, recenter])
         }
         Message::WinIdResolved(id) => {
@@ -1708,7 +1747,7 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
             // 启动兜底居中：SpecificWith 已处理大多数平台；这里再查一次显示器
             // 尺寸重居中，兼容 SpecificWith 未被应用的平台，并覆盖初始尺寸被
             // DPI 校正改变的情形（校正 resize 后还会由 WinResized 再居中一次）。
-            let recenter = recenter_window(app);
+            let recenter = recenter_window(app, false);
             Task::batch([maximize, scale, frame, recenter])
         }
         Message::ScaleChanged(scale) => {
@@ -1721,11 +1760,12 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
             // 跨屏时 dpi_size_corrected 已置位、不再改尺寸，但重居中仍要执行，
             // 让窗口在新显示器里保持居中。
             let size_fix = correct_size_once(app, scale);
-            let recenter = recenter_window(app);
+            // 跨屏 / DPI 变化：无条件居中（这不是用户拖拽，保持居中语义）
+            let recenter = recenter_window(app, false);
             Task::batch([size_fix, recenter])
         }
         Message::MonitorSizeFetched(payload) => {
-            let Some((w, h, monitor)) = payload else {
+            let Some((w, h, monitor, clamp_only)) = payload else {
                 return Task::none(); // 显示器尺寸查询失败：保留当前位置
             };
             let Some(id) = app.win_id else {
@@ -1733,6 +1773,10 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
             };
             // 最大化窗口的位置由系统管理，move_to 会破坏最大化布局
             if app.win_maximized {
+                return Task::none();
+            }
+            // 钳制模式：窗口装得进显示器就不动位置（拖拽期间不抢位置）
+            if clamp_only && w <= monitor.width && h <= monitor.height {
                 return Task::none();
             }
             let pos = center_position(iced::Size::new(w, h), monitor);
@@ -1753,6 +1797,11 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
         // 自绘标题栏：拖动 / 最小化 / 最大化还原 / 关闭（iced 0.14 原生窗口任务）
         Message::Titlebar(m) => match m {
             TitlebarMessage::Drag => iced::window::oldest().and_then(iced::window::drag),
+            // 边缘 / 角落热区按下后交给系统循环：按住期间 winit 持续跟随
+            // 鼠标改窗口大小，松开结束（与标题栏 drag 同一套机制）
+            TitlebarMessage::Resize(dir) => iced::window::oldest().and_then(move |id| {
+                iced::window::drag_resize(id, dir)
+            }),
             TitlebarMessage::Minimize => {
                 iced::window::oldest().and_then(|id| iced::window::minimize(id, true))
             }
@@ -1802,6 +1851,16 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
         Message::SpinnerTick => {
             app.work.frame += 1.0;
             app.id.frame += 1.0;
+            app.matte_anim += 1.0;
+            Task::none()
+        }
+        // 防抖落盘：seq 已过期（期间又有修改）则丢弃，由最新定时器补写
+        Message::PersistFlush(seq) => {
+            if seq != app.persist_seq || !app.persist_dirty {
+                return Task::none();
+            }
+            app.persist_dirty = false;
+            app.persist();
             Task::none()
         }
         // `ToastExpire` 已在 update() 里处理，这里不会到达
@@ -2200,6 +2259,9 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
     if app.sponsor_open {
         content_area = content_area.push(ui::dialog_sponsor::modal(app));
     }
+    // 抠图进度浮层已下沉到各页画布区（page_work::stage_area /
+    // page_idphoto::preview）：只在 ONNX 推理期间出现，且只在画布区
+    // 内居中显示、为该区域最上层 —— 不再全内容区遮罩。
     // Compact 档收紧外壳留白与面板间距（10 → 6），给内容区让出宽度。
     // 注意：档位判定用标准口径（BODY_PAD=10），实际渲染收紧后内容会比
     // 估算宽 8px —— 误差方向是「更宽」，只会更宽松不会溢出。
@@ -2225,10 +2287,21 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
         .padding(chrome_pad)
         .style(theme::app_bg);
 
-    iced::widget::column![titlebar, main_area]
+    let shell = iced::widget::column![titlebar, main_area]
         .width(iced::Length::Fill)
-        .height(iced::Length::Fill)
-        .into()
+        .height(iced::Length::Fill);
+
+    // 无装饰窗口的边缘缩放热区：叠在整窗最上层（仅窗口边缘 6px 窄条，
+    // Stack 后层优先命中、捕获后不下传，不影响内容区交互）；最大化后
+    // 不渲染（系统还原操作经标题栏双击 / 最大化钮）。
+    if app.win_maximized {
+        shell.into()
+    } else {
+        iced::widget::stack![shell, ui::shell::resize_edges()]
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into()
+    }
 }
 
 /// 消息中心浮层（右下角弹出：标题 + 全部已读 + 消息列表 + 空态）
@@ -2402,6 +2475,24 @@ pub fn window_settings() -> window::Settings {
 /// 优先从可执行文件所在目录加载 `icons/icon.png`，
 /// 加载失败时回退到内嵌的 `icon-badge.png`。
 /// 图标会被缩放到 256x256（Windows 标准最大图标尺寸）。
+/// 内嵌徽章 PNG（编译时打包进二进制）：抠图进度浮层与窗口图标共用。
+const BADGE_PNG: &[u8] = include_bytes!("../icons/icon-badge.png");
+
+/// 内嵌 logo SVG（编译时打包进二进制）：抠图进度浮层的矢量 logo 源。
+/// 圆形底盘 + 鸟形图案一体（viewBox 512×512，clipPath 圆形裁剪），
+/// 由几何管线按目标尺寸光栅化 —— 呼吸缩放时始终是真矢量边缘。
+const LOGO_SVG: &[u8] = include_bytes!("../icons/icon-badge.svg");
+
+/// logo SVG 句柄（全局只建一次 —— Handle id 稳定，iced_wgpu 的
+/// SVG 光栅缓存按 id 命中；呼吸缩放仅产生 7 个整数尺寸档位）。
+pub fn logo_svg_handle() -> iced::advanced::svg::Handle {
+    use std::sync::OnceLock;
+    static HANDLE: OnceLock<iced::advanced::svg::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| iced::advanced::svg::Handle::from_memory(LOGO_SVG))
+        .clone()
+}
+
 fn window_icon() -> Option<window::Icon> {
     // 诊断日志统一走 core::logging（release 版无控制台，exe 目录不可写）
     fn log(msg: &str) {
@@ -2449,8 +2540,7 @@ fn window_icon() -> Option<window::Icon> {
     // 回退到内嵌的徽章图标（编译时打包进二进制）
     let img = img.or_else(|| {
         log("[icon] 使用内嵌 icon-badge.png");
-        const BADGE: &[u8] = include_bytes!("../icons/icon-badge.png");
-        match image::load_from_memory(BADGE) {
+        match image::load_from_memory(BADGE_PNG) {
             Ok(decoded) => {
                 let rgba = decoded.to_rgba8();
                 log(&format!(

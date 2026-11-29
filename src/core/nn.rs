@@ -1075,6 +1075,25 @@ pub fn release_all() {
     *SESSIONS.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
+/// 空闲预热：后台线程把指定模型的会话建好（dylib 加载 + DirectML EP 注册
+/// + 权重读取，大模型 10s+），之后首次推理只剩纯推理耗时。
+/// 供启动后静默调用 —— 失败只记日志（真推理时再走正常加载/报错路径）；
+/// 与真实推理并发安全：get_session 全程持有 SESSIONS 锁，用户抢先发起
+/// 推理时最多等预热完成，随后直接命中缓存。
+pub fn prewarm(info: &NnModelInfo) {
+    let info = info.clone();
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        match get_session(&info) {
+            Ok(()) => nn_log(&format!(
+                "[prewarm] {}（{}）会话就绪，耗时 {:?}",
+                info.name, info.id, t0.elapsed()
+            )),
+            Err(e) => nn_log(&format!("[prewarm] {} 预热失败：{e}", info.name)),
+        }
+    });
+}
+
 /* ═════════════════ 推理主入口 ═════════════════ */
 
 /// NN 推理全局闸门：同一时刻只允许一个 ONNX 推理在跑。

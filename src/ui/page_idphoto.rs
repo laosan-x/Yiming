@@ -300,20 +300,18 @@ pub fn update(app: &mut App, msg: IdMessage) -> Task<Message> {
         }
         IdMessage::SetZoom(v) => {
             s.zoom = v.clamp(80, 200);
-            app.persist();
-            return debounce_render();
+            // 滑块 tick 高频：配置防抖落盘（下同）
+            return Task::batch([app.persist_soon(), debounce_render()]);
         }
         IdMessage::SetOffY(v) => {
             // 与滑块范围、compute_align 的 off_y 钳制（±45）一致
             s.off_y = v.clamp(-45, 45);
-            app.persist();
-            return debounce_render();
+            return Task::batch([app.persist_soon(), debounce_render()]);
         }
         IdMessage::SetErode(v) => {
             s.erode = v.clamp(0, 3);
             s.erode_cache_key = None;
-            app.persist();
-            return debounce_render();
+            return Task::batch([app.persist_soon(), debounce_render()]);
         }
         IdMessage::SetPaper(i) => {
             s.paper_idx = i.min(ID_PAPERS.len() - 1);
@@ -378,8 +376,7 @@ pub fn update(app: &mut App, msg: IdMessage) -> Task<Message> {
         }
         IdMessage::SetDpi(v) => {
             s.dpi = v;
-            app.persist();
-            return debounce_render();
+            return Task::batch([app.persist_soon(), debounce_render()]);
         }
         IdMessage::ExportSingle => {
             let Some(fg) = app.id.fg.as_ref().map(std::sync::Arc::clone) else {
@@ -1508,7 +1505,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             shadow: iced::Shadow::default(),
             snap: false,
         });
-        container(
+        let empty_body = container(
             column![
                 dropzone,
                 row![
@@ -1547,8 +1544,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        .center_y(Length::Fill);
+        // 首张照片解码完成进入抠图推理时（单张「选择照片」不进批量队列，
+        // 页面仍停在空状态分支）：logo 进度浮层同样叠在内容区最上层，
+        // 与工作台页 / 队列预览分支（preview()）的浮层逻辑一致。
+        if s.busy {
+            Stack::new()
+                .push(empty_body)
+                .push(crate::ui::widgets::matte_overlay(
+                    app.matte_anim,
+                    "MODNet",
+                    crate::app::logo_svg_handle(),
+                ))
+                .into()
+        } else {
+            empty_body.into()
+        }
     } else if crate::ui::is_narrow(app) {
         // 窄窗口：侧栏固定 300px 会挤掉预览区，改为上下堆叠（预览在上、侧栏在下）。
         column![
@@ -1581,20 +1592,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .style(app_bg);
 
-    // 推理中覆盖层（参考 `.processing` + `.proc-card`）：本地 ONNX 抠图期间
-    // 在整页之上叠一层半透明遮罩 + 居中「正在抠图…」卡片，同时屏蔽误操作。
-    // 不 busy 时不 push，Stack 只有基底层，零额外开销。
+    // 覆盖层（参考 `.processing` + `.proc-card`）：只保留「载入图片」页内
+    // 浮层；抠图推理（busy）由画布区内的 logo 进度浮层负责（见 preview()
+    // 的 stage Stack）。不 busy/loading 时不 push，Stack 只有基底层，零额外开销。
     let mut root = Stack::new()
         .width(Length::Fill)
         .height(Length::Fill)
         .push(base);
-    if s.busy || s.loading {
-        let (t, sub) = if s.loading {
-            (tr("正在载入图片…"), "")
-        } else {
-            (tr("正在抠图…"), "MODNet")
-        };
-        root = root.push(crate::ui::widgets::busy_overlay(t, sub, s.frame));
+    if s.loading {
+        root = root.push(crate::ui::widgets::busy_overlay(tr("正在载入图片…"), "", s.frame));
     }
     root.into()
 }
@@ -1915,7 +1921,23 @@ fn preview<'a>(app: &'a App) -> Element<'a, Message> {
     .padding(22)
     .style(stage_style);
 
-    column![toolbar, tabs, stage]
+    // 抠图推理（busy）：logo 进度浮层叠在画布 Stack 末位 —— 只覆盖画布区、
+    // 画布内居中、且是该区域最上层（工具条 / 规格页签 / 右侧栏不受遮罩影响）；
+    // 载入图片的页内浮层仍由 view() 顶层的 busy_overlay 负责。
+    let stage_el: Element<'_, Message> = if s.busy {
+        Stack::new()
+            .push(stage)
+            .push(crate::ui::widgets::matte_overlay(
+                app.matte_anim,
+                "MODNet",
+                crate::app::logo_svg_handle(),
+            ))
+            .into()
+    } else {
+        stage.into()
+    };
+
+    column![toolbar, tabs, stage_el]
         .spacing(12)
         .width(Length::Fill)
         .height(Length::Fill)

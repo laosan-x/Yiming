@@ -530,8 +530,13 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                 ParamKind::Defringe => app.work.params.defringe = v,
                 ParamKind::FillNeck => app.work.params.fill_neck = v,
             }
-            app.persist();
-            return if app.config.auto { request_recompute(app) } else { Task::none() };
+            // 滑块 tick 高频：配置防抖落盘，静止 600ms 后只写一次
+            let save = app.persist_soon();
+            return if app.config.auto {
+                Task::batch([save, request_recompute(app)])
+            } else {
+                save
+            };
         }
         WorkMessage::ToggleFill(v) => {
             app.work.params.fill = v;
@@ -637,6 +642,20 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                         .as_str()],
                 )),
                 _ => app.toast(trf("发现 {} 个神经网络模型", &[&n.to_string()])),
+            }
+            // 空闲预热：扫描完成 1.5s 后后台加载上次选中的 NN 模型会话，
+            // 首次抠图从「模型加载 10s+」降到纯推理耗时（色键预设无预热对象，
+            // PrewarmModel 分支内自然跳过）
+            return Task::perform(
+                tokio::time::sleep(std::time::Duration::from_millis(1500)),
+                |_| Message::Work(WorkMessage::PrewarmModel),
+            );
+        }
+        WorkMessage::PrewarmModel => {
+            // 上次选中的神经网络模型预热（"local-*" 色键预设无需预热）；
+            // prewarm 内部自起线程，不占用 spawn_blocking 线程池
+            if let Some(info) = nn_info_for(app, &app.config.model) {
+                crate::core::nn::prewarm(&info);
             }
             return Task::none();
         }
@@ -1494,7 +1513,11 @@ fn recompute(app: &mut App) -> Task<Message> {
                         return Err(tr("推理线程异常退出（模型可能不兼容当前图片）").to_string())
                     }
                 };
-                let fg = img::apply_mask(&src, &mask);
+                let mut fg = img::apply_mask(&src, &mask);
+                // 边缘去色晕：与色键路径同源逻辑。软蒙版的半透明边缘带里
+                // 残留原背景色（截图重压缩下尤其明显，呈蓝/青镶边），按
+                // 「去色晕」滑块把边缘颜色拉向最不透明的邻近前景色。
+                defringe_img(&mut fg, &mask, w, h, defringe);
                 // base = 当前蒙版快照：画笔「恢复原始」行为与色键路径一致
                 let fg_count = mask.iter().filter(|&&v| v > 127).count();
                 perf_log("nn_matte+display", job_t0);
@@ -1999,20 +2022,21 @@ fn batch_export_stream(
     Task::stream(iced::stream::channel(16, async move |mut out| {
         use iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::message::WorkBatchEvent>();
-        // 解码 → 处理 的内部通道
+        // 解码 → 处理 的内部通道。**必须有界(2)**：整图 RGBA 约 46MB/张（4K 级），
+        // 无界通道在推理慢于解码时（CPU 路径）会让解码线程无背压囤积整批图片
+        //（50 张 ≈ 2.3GB 内存尖峰）。容量 2 = 预取两张喂饱推理，足够掩盖解码抖动。
         let (work_tx, mut work_rx) =
-            tokio::sync::mpsc::unbounded_channel::<
-                Result<(usize, img::LoadedImage), (usize, String)>,
-            >();
-        // 解码线程：逐张读图（预取），处理线程抠图时它已ahead解码下一张
+            tokio::sync::mpsc::channel::<Result<(usize, img::LoadedImage), (usize, String)>>(2);
+        // 解码线程：逐张读图（预取），处理线程抠图时它已ahead解码下一张；
+        // 有界通道下 send 改 blocking_send（同步线程内等待空位，形成背压）
         std::thread::spawn(move || {
             for (idx, path) in jobs {
                 match img::load_file(&path) {
                     Ok(l) => {
-                        let _ = work_tx.send(Ok((idx, l)));
+                        let _ = work_tx.blocking_send(Ok((idx, l)));
                     }
                     Err(e) => {
-                        let _ = work_tx.send(Err((idx, format!("{}：{e}", path.display()))));
+                        let _ = work_tx.blocking_send(Err((idx, format!("{}：{e}", path.display()))));
                     }
                 }
             }
@@ -2222,21 +2246,38 @@ pub fn view(app: &App) -> Element<'_, Message> {
             },
         )
     };
-    // 画布区域：载入/处理中时，加载动画只在画布内居中显示
-    let stage_area: Element<'_, Message> = if w.busy || w.loading || w.exporting || w.scanning {
+    // 画布区域：载入/处理中时，加载动画只在画布内居中显示。
+    // 载入 / 导出 / 扫描用页内轻量浮层（busy_overlay）；抠图推理（busy）
+    // 用 logo 进度浮层 —— 同样叠在画布 Stack 末位：只覆盖画布区、画布内
+    // 居中、且是该区域最上层（工具条 / 视图条 / 检查器不受遮罩影响）。
+    let stage_area: Element<'_, Message> = if w.loading || w.exporting || w.scanning {
         let (t, sub): (&'static str, &'static str) = if w.scanning {
             (tr("正在扫描模型…"), "")
         } else if w.loading {
             (tr("正在载入图片…"), "")
-        } else if w.exporting {
-            (tr("正在导出…"), "")
         } else {
-            (tr("正在抠图…"), "SmartMatte")
+            (tr("正在导出…"), "")
         };
         container(
             stack![
                 stage,
                 crate::ui::widgets::busy_overlay(t, sub, w.frame)
+            ]
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(20.0)
+        .style(stage_bg(BG()))
+        .into()
+    } else if w.busy {
+        container(
+            stack![
+                stage,
+                crate::ui::widgets::matte_overlay(
+                    app.matte_anim,
+                    "SmartMatte",
+                    crate::app::logo_svg_handle(),
+                )
             ]
         )
         .width(Length::Fill)

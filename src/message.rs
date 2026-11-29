@@ -47,7 +47,7 @@ pub enum Message {
     ScaleChanged(f32),
     /// 显示器逻辑尺寸查询回传，用于窗口重居中。
     /// Some((窗口宽, 窗口高, 显示器逻辑尺寸))；查询失败为 None。
-    MonitorSizeFetched(Option<(f32, f32, iced::Size)>),
+    MonitorSizeFetched(Option<(f32, f32, iced::Size, bool)>),
     /// 自绘标题栏（无系统 decorations 后的窗口控制）
     Titlebar(TitlebarMessage),
     /// 启动时解析主窗口 Id（window::oldest）
@@ -60,6 +60,9 @@ pub enum Message {
     Sponsor(SponsorMessage),
     /// 旋转 spinner 帧推进（仅载入/处理期间由时间订阅派发）
     SpinnerTick,
+    /// 配置防抖落盘：persist_soon 的定时器到期。seq 与最新一次请求不一致
+    /// 说明期间又有修改（其定时器会继续补写），本帧直接丢弃
+    PersistFlush(u64),
     /// 关于页：重新读取 content/about/*.md
     AboutReload,
     /// 会话空闲清扫：世代号匹配（期间无新推理）时释放全部模型会话
@@ -104,10 +107,15 @@ pub enum Message {
 }
 
 /// 自绘标题栏的窗口控制（应用关闭系统 decorations 后启用）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// 注意：不可 derive PartialEq —— `Resize` 携带的 `iced::window::Direction`
+/// 未实现该 trait；当前无消息相等性比较需求。
+#[derive(Debug, Clone, Copy)]
 pub enum TitlebarMessage {
     /// 按住标题空白区拖动窗口
     Drag,
+    /// 按住边缘 / 角落热区缩放窗口（无装饰窗口需自建热区触发）
+    Resize(iced::window::Direction),
     /// 最小化
     Minimize,
     /// 最大化 / 还原（双击标题区同效）
@@ -297,6 +305,9 @@ pub enum WorkMessage {
     /// 后台扫描结果（None = 扫描线程异常退出）。
     /// 扫描会完整加载每个 .onnx 读输入尺寸，放阻塞线程池避免冻结 UI。
     ModelsScanned(Option<(Option<PathBuf>, Vec<crate::core::nn::NnModelInfo>)>),
+    /// 启动空闲预热：扫描完成后延时触发，后台加载上次选中的神经网络模型
+    /// 会话（DirectML 初始化 + 权重读取），首次抠图不再付 10s+ 加载成本
+    PrewarmModel,
     /// 笔刷属性
     SetBrushSize(i32),
     /// 滚轮 / [ ] 快捷键的笔刷大小增量（参考项目 wheel 与 [ ] 键）

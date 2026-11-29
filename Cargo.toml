@@ -7,9 +7,12 @@ license = "Apache-2.0"
 
 [dependencies]
 # ── UI：iced（Elm 架构 + wgpu 渲染，纯 Rust，无 WebView） ──
-# 注：不再启用 `svg` feature——resvg/usvg 字体整形链约 20 个 crate 只为渲染
-# 图标，已由 icons.rs 的「SVG 子集解析 + tiny-skia 光栅化」替代（见该模块注释）。
-iced = { version = "0.14", features = ["canvas", "image", "tokio", "advanced", "markdown"] }
+# `svg` feature：几何管线的 draw_svg 需要（logo 徽标矢量渲染）。此前为减
+# 依赖裁掉过（resvg/usvg 链约 20 crate），2026-11-29 因进度浮层 logo 需要
+# 真矢量（呼吸缩放时位图边缘会爬动）重新启用；SVG 由几何层按目标尺寸
+# 光栅化并按 (id, w, h) 缓存，呼吸 ±4% 仅 7 个整数尺寸档位，预热后零开销。
+# 注：icons.rs 的 UI 小图标仍走「SVG 子集解析 + tiny-skia」自有实现。
+iced = { version = "0.14", features = ["canvas", "image", "svg", "tokio", "advanced", "markdown"] }
 
 # 图标光栅化（与 iced_tiny_skia 同版本，零新增二进制；去 png-format 等非必需 feature）
 tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
@@ -77,8 +80,11 @@ strip = true
 # 静态链接 C 运行时库，避免目标电脑需要安装 VC++ Redistributable
 # 注：rustflags 已移至 .cargo/config.toml
 
-# 项目位于 SMB 网络盘：增量编译的锁文件在会话结束后删除失败（os error 5），
-# 且 target 被多台机器共享时锁目录互相冲突。禁用增量编译换取零构建警告；
-# 代价是改源码后单 crate 全量重编译（依赖仍走缓存）。
+# 项目源码位于 SMB 网络盘：此前 target 也跟着放盘上，增量编译锁文件在会话
+# 结束后删除失败（os error 5），且多台机器共享 target 目录互相冲突，被迫
+# incremental = false（改源码即单 crate 全量重编，~20s/次）。
+# 2026-11-29 起通过本机用户环境变量 CARGO_TARGET_DIR 把产物目录移到本地 SSD
+#（C:\cargo-target\cocole-iced，每台机器各自一份），锁冲突根因消除，
+# 恢复增量编译。注意：此环境变量只影响本机，不进仓库、不影响 CI。
 [profile.dev]
-incremental = false
+incremental = true

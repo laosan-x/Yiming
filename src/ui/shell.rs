@@ -572,6 +572,83 @@ pub fn titlebar(app: &App) -> Element<'_, Message> {
         .into()
 }
 
+/* ═════════════════ 无装饰窗口的边缘缩放热区 ═════════════════ */
+
+/// 边缘 / 角落热区宽度（逻辑 px）。Windows 原生无边框窗口的命中带约 8px，
+/// 这里取 6：足够好命中，又不会吃掉标题栏窗口控制钮的可点区域。
+const EDGE_PX: f32 = 6.0;
+
+/// 窗口四边 + 四角的鼠标缩放热区（全窗口 Stack 的最上层）。
+///
+/// winit 0.30 对 `decorations: false` 的窗口**没有**实现 WM_NCHITTEST
+/// 边缘命中（原生 HTLEFT/HTRIGHT 只在有系统装饰时由 DefWindowProc 返回），
+/// 所以自建 8 条 mouse_area：hover 时给出对应方向的缩放光标，按下时
+/// 发 `TitlebarMessage::Resize`，由 `window::drag_resize` 进入系统缩放循环
+/// （按住期间 winit 持续跟随鼠标改尺寸，松开结束）。
+///
+/// 定位规则（iced Stack 子元素从左上角布局）：东西条只占上下边之间的高度、
+/// 四角小方块叠在边上（Stack 后层优先命中），避免同一点位命中两条热区。
+/// 最大化状态下不渲染（app.rs view 控制），还原后恢复。
+pub fn resize_edges() -> Element<'static, Message> {
+    use iced::mouse::Interaction;
+    use iced::widget::mouse_area;
+    use iced::window::Direction;
+
+    let strip = |dir: Direction, cursor: Interaction| {
+        let (w, h) = match dir {
+            Direction::North | Direction::South => (Length::Fill, Length::Fixed(EDGE_PX)),
+            Direction::West | Direction::East => (Length::Fixed(EDGE_PX), Length::Fill),
+            _ => (Length::Fixed(EDGE_PX), Length::Fixed(EDGE_PX)),
+        };
+        // MouseArea 自身无 width/height 构建器，尺寸由内部 Space 决定
+        mouse_area(Space::new().width(w).height(h))
+            .interaction(cursor)
+            .on_press(Message::Titlebar(TitlebarMessage::Resize(dir)))
+            .into()
+    };
+    // Fill×Fill 容器只做定位（container 不截获鼠标），子热区条贴到对应边角
+    let pinned = |el: Element<'static, Message>, x: Alignment, y: Alignment| {
+        container(el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(x)
+            .align_y(y)
+            .into()
+    };
+    let (s, e) = (Alignment::Start, Alignment::End);
+    use Direction as D;
+    iced::widget::Stack::with_children(vec![
+        strip(D::North, Interaction::ResizingVertically),
+        strip(D::West, Interaction::ResizingHorizontally),
+        pinned(strip(D::East, Interaction::ResizingHorizontally), e, s),
+        pinned(strip(D::South, Interaction::ResizingVertically), s, e),
+        // 四角：斜向缩放（叠在边缘条之上，Stack 后层优先命中）
+        pinned(
+            strip(D::NorthWest, Interaction::ResizingDiagonallyDown),
+            s,
+            s,
+        ),
+        pinned(
+            strip(D::NorthEast, Interaction::ResizingDiagonallyUp),
+            e,
+            s,
+        ),
+        pinned(
+            strip(D::SouthWest, Interaction::ResizingDiagonallyUp),
+            s,
+            e,
+        ),
+        pinned(
+            strip(D::SouthEast, Interaction::ResizingDiagonallyDown),
+            e,
+            e,
+        ),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 /* ═════════════════ 窗口圆角 / 阴影恢复 ═════════════════ */
 
 /// Win11：给无装饰窗口（decorations: false）恢复系统圆角 + 阴影。

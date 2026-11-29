@@ -83,6 +83,11 @@ fn main() -> iced::Result {
     if args.get(1).map(String::as_str) == Some("--dump-mask") {
         std::process::exit(dump_mask(&args[2..]));
     }
+    // 开发用诊断子命令：跑指定 ONNX 模型并导出软蒙版裸字节（模型 A/B 对比用，
+    // 模型目录走 COCOLE_MODEL_DIR / 常规解析顺序）
+    if args.get(1).map(String::as_str) == Some("--dump-nn") {
+        std::process::exit(dump_nn(&args[2..]));
+    }
 
     // 强制 wgpu 使用 DX12 后端，避免与 ONNX Runtime 的 DirectML 冲突
     // （两者都用 DirectML 会导致 GPU 资源竞争，纹理创建失败）
@@ -108,6 +113,72 @@ fn main() -> iced::Result {
 
     crate::log_info!("[boot] 前置阶段合计 {:?}", t0.elapsed());
     app.run()
+}
+
+/// `cocole-iced --dump-nn <model.onnx 文件名> <in.rgba> <宽> <高> <out.mask>`
+///
+/// 跑指定神经网络模型（会话缓存/EP 回退与 UI 完全同路径），导出 0-255
+/// 软蒙版裸字节（w*h u8），stdout 输出耗时 JSON —— 用于多模型边缘质量 A/B。
+fn dump_nn(args: &[String]) -> i32 {
+    use core::nn;
+
+    if args.len() < 5 {
+        eprintln!("用法: cocole-iced --dump-nn <model.onnx 文件名> <in.rgba> <宽> <高> <out.mask>");
+        eprintln!("模型目录按常规顺序解析（可用 COCOLE_MODEL_DIR 指定）；输出为 w*h 的 u8 软蒙版。");
+        return 2;
+    }
+    let (w, h) = match (args[2].parse::<usize>(), args[3].parse::<usize>()) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
+        _ => {
+            eprintln!("宽/高无效");
+            return 2;
+        }
+    };
+    let data = match std::fs::read(&args[1]) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("读取失败：{e}");
+            return 1;
+        }
+    };
+    let need = w * h * 4;
+    if data.len() < need {
+        eprintln!("裸数据长度不足：{} < {}", data.len(), need);
+        return 1;
+    }
+
+    let (_dir, models) = nn::scan(None);
+    let Some(info) = models.iter().find(|m| m.file == args[0]).cloned() else {
+        eprintln!(
+            "模型 {} 不在扫描结果里（共 {} 个：{:?}）",
+            args[0],
+            models.len(),
+            models.iter().map(|m| m.file.as_str()).collect::<Vec<_>>()
+        );
+        return 2;
+    };
+    let t0 = std::time::Instant::now();
+    match nn::matte(&info, &data[..need], w, h) {
+        Ok(mask) => {
+            if let Err(e) = std::fs::write(&args[4], &mask) {
+                eprintln!("写入失败：{e}");
+                return 1;
+            }
+            let out = serde_json::json!({
+                "model": info.file,
+                "input_size": info.input_size,
+                "ep": if info.size_mb > 64.0 { "GPU(DirectML)" } else { "CPU" },
+                "ms": t0.elapsed().as_millis() as u64,
+                "out": args[4],
+            });
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("推理失败：{e}");
+            1
+        }
+    }
 }
 
 /// `cocole-iced --dump-mask <in.rgba> <宽> <高> <out.mask> [params.json]`

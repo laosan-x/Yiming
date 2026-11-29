@@ -15,6 +15,7 @@ use iced::{
 };
 
 use crate::message::Message;
+use crate::core::i18n::tr;
 use crate::theme::*;
 use crate::ui::icons::icon;
 
@@ -429,7 +430,10 @@ impl<Message> canvas::Program<Message> for Spinner {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let center = bounds.center();
+        // ⚠️ iced 0.14 的 Canvas::draw 会先 `with_translation(bounds.x, bounds.y)`
+        // 再调 program.draw —— program 内必须用**本地坐标**（原点 = 画布左上角）。
+        // 这里绝不能用 `bounds.center()`（绝对坐标），否则几何被二次平移出屏。
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         let start = self.frame * 0.6;
         let arc = canvas::path::Path::new(|b| {
             b.arc(canvas::path::arc::Arc {
@@ -460,6 +464,129 @@ pub fn busy_overlay<'a>(title: &'a str, sub: &'a str, frame: f32) -> Element<'a,
             .align_x(Alignment::Center),
         )
         .padding(pad(24.0, 32.0, 24.0, 32.0))
+        .style(proc_card_style),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .style(scrim_style)
+    .into()
+}
+
+/* ═════════════════ 抠图进度浮层（logo 进度条） ═════════════════ */
+
+/// logo 圆盘基准直径（逻辑 px）；呼吸缩放以此为基准 ±4%。
+const LOGO_DISC: f32 = 52.0;
+
+/// 抠图进度 logo 环形进度 Canvas 程序：外圈轨道 + 强调色弧段 + 居中 logo。
+///
+/// logo **整体在几何层矢量绘制**：
+/// - 黑色圆盘用 `fill` 圆兜底（几何管线抗锯齿，SVG 未就绪的首帧也不空白）；
+/// - 鸟形 + 圆形徽标用 `draw_svg` 画**真矢量**（iced `svg` feature 的 resvg
+///   管线）—— 呼吸缩放时每帧按目标尺寸重新光栅化，边缘永远平滑，不存在
+///   位图重采样的边缘爬动；光栅结果按 (id, w, h) 缓存，呼吸 ±4% 仅
+///   7 个整数尺寸档位，预热后零开销；
+/// - 呼吸缩放（±4%，相位 0.11 与弧长 0.07 错开）在同一帧几何里同步计算。
+pub struct LogoRing {
+    pub frame: f32,
+    /// logo 矢量源（`None` 时只画纯色圆盘）。
+    pub badge: Option<iced::advanced::svg::Handle>,
+}
+
+impl<Message> canvas::Program<Message> for LogoRing {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut f = Frame::new(renderer, bounds.size());
+        // ⚠️ 本地坐标（同 Spinner：iced 0.14 Canvas 已带 translation，
+        // 用 bounds.center() 绝对坐标会被二次平移画出屏幕）
+        let c = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let r = bounds.width.min(bounds.height) / 2.0 - 3.0;
+        // 常驻轨道（淡描边色整圈）
+        let track = Path::circle(c, r);
+        f.stroke(&track, Stroke::default().with_color(LINE()).with_width(3.0));
+        // 强调色弧段：恒速旋转 + 弧长伸缩（Material 风格 spinner）。
+        // 弧长 1.2~2.9 rad 由慢相位正弦驱动（0.07，周期 ≈90 帧），与恒速
+        // 旋转（0.16 rad/帧）频率错开 —— 弧段一边转一边长/短，视觉上
+        // 比「固定弧长匀速转圈」更有推进感，也不会显得机械。
+        let start = self.frame * 0.16;
+        let sweep = 1.2 + 1.7 * (0.5 + 0.5 * (self.frame * 0.07).sin());
+        let arc = Path::new(|b| {
+            b.arc(canvas::path::arc::Arc {
+                center: c,
+                radius: r,
+                start_angle: iced::Radians(start),
+                end_angle: iced::Radians(start + sweep),
+            });
+        });
+        f.stroke(
+            &arc,
+            Stroke::default()
+                .with_color(ACC())
+                .with_width(3.0)
+                .with_line_cap(canvas::LineCap::Round),
+        );
+
+        // ── logo：白色矢量底盘 + SVG 真矢量徽标，同步呼吸（±4%）──
+        // 注意 SVG 是「描摹式」单路径：黑色圆底 + 鸟形 = 非零环绕规则挖出的
+        // 镂空，透出的是下层颜色 —— 底盘必须是白色（鸟的颜色），画黑盘会把
+        // 鸟形「填没」。SVG 光栅化异步上传（首帧可能未就绪），底盘兜底防闪空。
+        let breathe = 1.0 + 0.04 * (self.frame * 0.11).sin();
+        let d = LOGO_DISC * breathe;
+        f.fill(&Path::circle(c, d / 2.0), Color::WHITE);
+        if let Some(handle) = &self.badge {
+            let rect = Rectangle::new(
+                Point::new(c.x - d / 2.0, c.y - d / 2.0),
+                Size::new(d, d),
+            );
+            f.draw_svg(rect, iced::advanced::svg::Svg::new(handle.clone()));
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// 抠图进度浮层：应用 logo 居中呼吸 + 外圈进度弧。
+///
+/// 只在 ONNX 推理期间出现，由各页把本浮层 push 进**画布区自己的
+/// Stack 末位**（工作台 `page_work::stage_area` / 证件照 `page_idphoto::preview`）
+/// —— 动画只覆盖画布区、在画布内居中且是该区域最上层，不再全内容区遮罩；
+/// 载入 / 导出 / 扫描仍用各页自己的 [`busy_overlay`] 轻量浮层。
+/// logo 本体即进度指示 —— 呼吸缩放 + 透明度脉动由 `matte_anim` 帧驱动，
+/// 弧段在外圈旋转伸缩。
+///
+/// `badge` 传 [`crate::app::logo_svg_handle`] 的矢量句柄（512×512 圆形徽标，
+/// 几何管线按目标尺寸光栅化，呼吸缩放下边缘始终平滑）。
+pub fn matte_overlay<'a>(
+    frame: f32,
+    sub: &'a str,
+    badge: iced::advanced::svg::Handle,
+) -> Element<'a, Message> {
+    container(
+        container(
+            column![
+                // logo（矢量圆盘 + 鸟形位图 + 外圈进度弧）全部在 Canvas 几何层
+                // 绘制（见 LogoRing）：呼吸缩放 / 透明度不再走 Image 控件变换
+                Canvas::new(LogoRing { frame, badge: Some(badge) })
+                    .width(Length::Fixed(96.0))
+                    .height(Length::Fixed(96.0)),
+                text(tr("正在抠图…"))
+                    .size(13.0)
+                    .font(bold_font())
+                    .color(TXT()),
+                text(sub).size(FS_SM).color(TXT2()),
+            ]
+            .spacing(14)
+            .align_x(Alignment::Center),
+        )
+        .padding(pad(28.0, 44.0, 28.0, 44.0))
         .style(proc_card_style),
     )
     .width(Length::Fill)
