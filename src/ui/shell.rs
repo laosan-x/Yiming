@@ -5,7 +5,8 @@
 use std::sync::OnceLock;
 
 use iced::widget::image::Handle;
-use iced::widget::{button, column, container, image, row, text, Space};
+use iced::widget::{button, column, container, image, row, scrollable, text, Space};
+use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::tooltip;
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow};
 
@@ -52,7 +53,8 @@ fn brand_badge<'a>(inner: f32) -> Element<'a, Message> {
 /* ═════════════════ 侧栏 ═════════════════ */
 
 pub fn sidenav<'a>(app: &'a App) -> Element<'a, Message> {
-    let collapsed = app.nav_collapsed;
+    // Compact 档自动折叠（除非用户手动切换过，见 effective_nav_collapsed）
+    let collapsed = app.effective_nav_collapsed();
     let w = if collapsed { NAV_W_COLLAPSED } else { NAV_W };
 
     // ── 品牌 ──
@@ -243,22 +245,38 @@ pub fn sidenav<'a>(app: &'a App) -> Element<'a, Message> {
 
     // 侧栏 = 品牌组 / 导航组 / 收起 / 消息 / 页脚，组间距 16px（参考 `.sidenav{gap:16px}`）
     // 消息按钮在收起按钮下方（应用户要求调整布局顺序）
-    container(
-        column![
-            brand_block,
-            nav_group,
-            Space::new().height(Length::Fill),
-            collapse_btn,
-            bell_btn,
-            foot,
-        ]
-        .spacing(16),
-    )
-    .padding(pad(12.0, 10.0, 12.0, 10.0))
-    .width(Length::Fixed(w))
-    .height(Length::Fill)
-    .style(crate::theme::sidenav)
-    .into()
+    //
+    // 极短窗口（<500 逻辑高）：弹性 Fill 间隔会把底部铃铛 / 页脚挤出可视区，
+    // 改为固定小间隔 + 隐藏页脚，并套滚动兜底，保证消息中心入口始终可达。
+    let short = crate::ui::responsive::is_short_window(app.win_h);
+    let mut side_col: iced::widget::Column<'a, Message> = column![brand_block, nav_group];
+    side_col = side_col.push(if short {
+        Space::new().height(Length::Fixed(8.0))
+    } else {
+        Space::new().height(Length::Fill)
+    });
+    side_col = side_col.push(collapse_btn).push(bell_btn);
+    if !short {
+        side_col = side_col.push(foot);
+    }
+    let side_col = side_col.spacing(if short { 8.0 } else { 16.0 }).width(Length::Fill);
+
+    let side_el: Element<'a, Message> = if short {
+        scrollable(side_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(Direction::Vertical(Scrollbar::new().width(3).scroller_width(3)))
+            .into()
+    } else {
+        side_col.into()
+    };
+
+    container(side_el)
+        .padding(pad(if short { 8.0 } else { 12.0 }, NAV_PAD_X, 8.0, NAV_PAD_X))
+        .width(Length::Fixed(w))
+        .height(Length::Fill)
+        .style(crate::theme::sidenav)
+        .into()
 }
 
 /// 导航按钮内容容器（**左对齐**，垂直居中）—— 展开态菜单项用
@@ -323,35 +341,67 @@ pub fn statusbar<'a>(app: &'a App) -> Element<'a, Message> {
         tr(app.page.label()).to_string()
     };
 
-    container(
-        row![
-            text(st_msg).size(FS_XS).color(TXT2()),
-            Space::new().width(Length::Fill),
-            item(tr("耗时"), time, true),
-            item(tr("前景"), ratio, false),
-            item(tr("尺寸"), res, false),
-            item(tr("补孔"), holes, false),
-            text(state).size(FS_XS).color(OK()),
-            Space::new().width(12.0),
-            sb_div(),
-            Space::new().width(12.0),
-            text(&app.cpu_text).size(FS_XS).color(TXT3()),
-            text(&app.mem_text).size(FS_XS).color(TXT3()),
+    // Compact 档：隐藏 CPU / 内存 / 本地推理等低优先级项，只留耗时 / 前景 /
+    // 尺寸 / 补孔 / 状态，间距收至 8 —— 避免 520 以下内容宽把状态栏挤爆。
+    let compact = app.tier() == crate::ui::LayoutTier::Compact;
+    let sb_spacing = if compact { 8.0 } else { 14.0 };
+    let mut sb = row![
+        status_message(st_msg),
+        Space::new().width(Length::Fill),
+        item(tr("耗时"), time, true),
+        item(tr("前景"), ratio, false),
+        item(tr("尺寸"), res, false),
+        item(tr("补孔"), holes, false),
+        text(state).size(FS_XS).color(OK()),
+    ]
+    .spacing(sb_spacing)
+    .align_y(Alignment::Center);
+    if !compact {
+        sb = sb.push(Space::new().width(12.0));
+        sb = sb.push(sb_div());
+        sb = sb.push(Space::new().width(12.0));
+        sb = sb.push(text(&app.cpu_text).size(FS_XS).color(TXT3()));
+        sb = sb.push(text(&app.mem_text).size(FS_XS).color(TXT3()));
+        sb = sb.push(
             row![
                 icon("dot", 8.0, OK()),
                 text(tr("本地推理")).size(FS_XS).color(TXT2())
             ]
             .spacing(4)
             .align_y(Alignment::Center),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .padding(pad(0.0, 14.0, 0.0, 14.0)),
-    )
+        );
+    }
+
+    let sb = sb.padding(pad(0.0, 14.0, 0.0, 14.0));
+    container(sb)
+        .width(Length::Fill)
+        .height(Length::Fixed(STATUSBAR_H))
+        .align_y(iced::alignment::Vertical::Center)
+        .style(crate::theme::statusbar)
+        .into()
+}
+
+/// 状态栏左侧消息：长文件名单行省略，悬停 tooltip 显示全文。
+/// `Length::Fill + clip(true)` 让它只吃剩余空间，不挤掉右侧指标。
+fn status_message(msg: String) -> Element<'static, Message> {
+    container(tooltip(
+        container(text(msg.clone()).size(FS_XS).color(TXT2()).wrapping(text::Wrapping::None))
+            .width(Length::Fill)
+            .clip(true),
+        container(text(msg).size(FS_XS).color(TXT()))
+            .padding(pad(5.0, 10.0, 5.0, 10.0))
+            .style(|_t| container::Style {
+                background: Some(Background::Color(PANEL())),
+                border: Border {
+                    color: LINE(),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        tooltip::Position::Top,
+    ))
     .width(Length::Fill)
-    .height(Length::Fixed(STATUSBAR_H))
-    .align_y(iced::alignment::Vertical::Center)
-    .style(crate::theme::statusbar)
     .into()
 }
 

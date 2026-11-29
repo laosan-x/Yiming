@@ -417,6 +417,8 @@ pub const R_PANEL: f32 = 14.0; // --r-panel
 pub const NAV_W: f32 = 200.0;
 /// `.sidenav.collapsed{width:60px}`
 pub const NAV_W_COLLAPSED: f32 = 60.0;
+/// 侧栏容器左右内边距（`shell.rs` 的 `.sidenav` padding 左右各 10px）
+pub const NAV_PAD_X: f32 = 10.0;
 /// `.inspector{width:300px}`
 pub const INSPECTOR_W: f32 = 300.0;
 /// `.toolstrip{height:46px}`

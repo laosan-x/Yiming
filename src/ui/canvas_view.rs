@@ -193,6 +193,24 @@ pub struct StageView<'a> {
     pub tool: Tool,
 }
 
+/// 指针事件是否必须先拿到「画布内精确坐标」才能处理。
+///
+/// 这是「橡皮擦第一笔无效」修复的核心契约，单独抽成纯函数以便回归测试：
+/// - `ButtonReleased` / `CursorLeft` / `WheelScrolled` **不需要**坐标 —— 光标
+///   滑出画布边界时它们照样送达，若在 `position_in(bounds)?` 之后处理就会被
+///   提前丢弃，导致涂抹的松手提交（StageRelease）永远发不出去。
+/// - `ButtonPressed` / `CursorMoved` 需要坐标换算成图像像素。
+/// - 其余事件不关心（返回 `false`，由调用方按自身逻辑忽略）。
+pub(crate) fn event_needs_coords(event: &iced::Event) -> bool {
+    use iced::Event;
+    use iced::mouse::{Button, Event as MouseEvent};
+    matches!(
+        event,
+        Event::Mouse(MouseEvent::ButtonPressed(Button::Left))
+            | Event::Mouse(MouseEvent::CursorMoved { .. })
+    )
+}
+
 /// 底层画布的缓存状态：`geometry::Cache` 缓存「棋盘格 + 全幅图」几何，
 /// 仅当显示内容变化时才重画；`sig` 记录上次重画时的关键字段，用于判定失效。
 ///
@@ -280,6 +298,53 @@ impl<'a> canvas::Program<Message> for StageView<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        // ── 不依赖指针坐标的事件，必须先于 position_in(bounds)? 处理 ──
+        // 这些事件在光标滑出画布边界时同样会送达；若被 `?` 提前挡掉，
+        // 涂抹的松手提交（StageRelease）就永远发不出去 —— 这正是
+        // 「第一笔改了 mask 却没合成、第二笔才一起显现」的根因。
+        // 注意：Iced 的 and_capture 只是「单事件阻止冒泡」，不跨事件；
+        // 真正的兜底是下面把 release/leave 从坐标依赖中解放出来。
+        if !event_needs_coords(event) {
+            match event {
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    return Some(canvas::Action::publish(
+                        Message::Work(crate::message::WorkMessage::StageRelease),
+                    ));
+                }
+                iced::Event::Mouse(mouse::Event::CursorLeft) => {
+                    return Some(canvas::Action::publish(
+                        Message::Work(crate::message::WorkMessage::StageLeave),
+                    ));
+                }
+                // ── 滚轮（参考项目 bind.js:470 的 wheel 分支）──
+                // 光标是否在画布内无关，故提前到坐标检查之前。
+                // 智能抠图 / 看图工具（含对比 / 原图模式）→ 缩放，步进 0.9/1.1；
+                // 画笔工具 → 笔刷大小 ±2。对比模式下滚轮照样缩放（分割线仍可拖）。
+                // 参考项目里 Ctrl+滚轮任何工具都缩放，但 iced 的 WheelScrolled
+                // 不带修饰键状态，画笔工具下以笔刷优先（高频用法）。
+                iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    let up = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => *y > 0.0,
+                        mouse::ScrollDelta::Pixels { y, .. } => *y > 0.0,
+                    };
+                    let msg = if matches!(self.tool, Tool::Keep | Tool::Erase) {
+                        Message::Work(crate::message::WorkMessage::SetBrushSizeStep(if up {
+                            2
+                        } else {
+                            -2
+                        }))
+                    } else if up {
+                        Message::Work(crate::message::WorkMessage::ZoomStep(1.1))
+                    } else {
+                        Message::Work(crate::message::WorkMessage::ZoomStep(0.9))
+                    };
+                    return Some(canvas::Action::publish(msg));
+                }
+                _ => {}
+            }
+        }
+
+        // ↓ 以下事件需要精确指针坐标；光标不在画布内则不处理
         let pos = cursor.position_in(bounds)?;
         let img = self.geom.to_img(pos, bounds);
         match event {
@@ -288,14 +353,12 @@ impl<'a> canvas::Program<Message> for StageView<'a> {
                     screen: pos,
                     img,
                     bounds: (bounds.width, bounds.height),
-                })),
+                }))
+                // 捕获本次按下：阻止 overlay/祖先把它再解释成别的交互。
+                // 注意 Iced 的 capture 是单事件级，move/release 仍需靠上面的
+                // 坐标无关分支保证送达。
+                .and_capture(),
             ),
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(
-                canvas::Action::publish(Message::Work(crate::message::WorkMessage::StageRelease)),
-            ),
-            iced::Event::Mouse(mouse::Event::CursorLeft) => Some(canvas::Action::publish(
-                Message::Work(crate::message::WorkMessage::StageLeave),
-            )),
             iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => Some(
                 canvas::Action::publish(Message::Work(crate::message::WorkMessage::StageMove {
                     screen: pos,
@@ -303,31 +366,6 @@ impl<'a> canvas::Program<Message> for StageView<'a> {
                     bounds: (bounds.width, bounds.height),
                 })),
             ),
-            // ── 滚轮（参考项目 bind.js:470 的 wheel 分支）──
-            // 智能抠图 / 看图工具（含对比 / 原图模式）→ 缩放，步进 0.9/1.1；
-            // 画笔工具 → 笔刷大小 ±2。
-            // 参考实现里滚轮处理器**没有**按视图模式特判 —— 对比模式下滚轮照样
-            // 缩放（分割线仍可拖，互不干扰）。之前在这里禁掉是自行加戏，已移除。
-            // 参考项目里 Ctrl+滚轮任何工具都缩放，但 iced 的 WheelScrolled 事件
-            // 不带修饰键状态，画笔工具下以笔刷优先（这正是画笔场景的高频用法）。
-            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let up = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y > 0.0,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y > 0.0,
-                };
-                let msg = if matches!(self.tool, Tool::Keep | Tool::Erase) {
-                    Message::Work(crate::message::WorkMessage::SetBrushSizeStep(if up {
-                        2
-                    } else {
-                        -2
-                    }))
-                } else if up {
-                    Message::Work(crate::message::WorkMessage::ZoomStep(1.1))
-                } else {
-                    Message::Work(crate::message::WorkMessage::ZoomStep(0.9))
-                };
-                Some(canvas::Action::publish(msg))
-            }
             _ => None,
         }
     }
@@ -989,4 +1027,46 @@ pub fn stage_canvas<'a>(base: StageView<'a>, overlay: StageOverlay) -> Element<'
         Canvas::new(overlay).width(Length::Fill).height(Length::Fill),
     ]
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::mouse::{Button, Event as MouseEvent};
+
+    /// 回归：松手/离开/滚轮必须不依赖坐标 —— 光标滑出画布时照样送达，
+    /// 若被 `position_in(bounds)?` 挡掉，涂抹提交就永远发不出去（橡皮擦
+    /// 第一笔无效的根节点）。按下/移动则必须要求坐标。
+    #[test]
+    fn coordless_events_are_not_gated_by_position() {
+        let no_coord: Vec<iced::Event> = vec![
+            iced::Event::Mouse(MouseEvent::ButtonReleased(Button::Left)),
+            iced::Event::Mouse(MouseEvent::CursorLeft),
+            iced::Event::Mouse(MouseEvent::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+            }),
+        ];
+        for e in &no_coord {
+            assert!(
+                !event_needs_coords(e),
+                "松手/离开/滚轮不得被坐标检查拦截: {e:?}"
+            );
+        }
+
+        let needs_coord: Vec<iced::Event> = vec![
+            iced::Event::Mouse(MouseEvent::ButtonPressed(Button::Left)),
+            iced::Event::Mouse(MouseEvent::CursorMoved { position: Point::ORIGIN }),
+        ];
+        for e in &needs_coord {
+            assert!(event_needs_coords(e), "按下/移动必须先取坐标: {e:?}");
+        }
+    }
+
+    /// 回归：右键松手等非左键事件不属于需要坐标的路径，也不应与左键
+    /// 松手提交混淆（左键 release 才是涂抹提交点）。
+    #[test]
+    fn right_button_release_is_not_a_paint_coord_event() {
+        let e = iced::Event::Mouse(MouseEvent::ButtonReleased(Button::Right));
+        assert!(!event_needs_coords(&e));
+    }
 }

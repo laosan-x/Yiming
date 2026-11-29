@@ -121,10 +121,15 @@ pub fn update(app: &mut App, msg: SettingsMessage) -> Task<Message> {
                 return Task::none();
             };
 
-            // 目标目录：主 models 目录（不存在则用 exe 同级的回退路径）
-            let dest_dir = nn::models_dir().0;
-            // 重复下载：目标文件已存在则直接提示，不覆盖
-            if dest_dir.join(&model.file).exists() {
+            // 目标目录：主 models 目录；安装版主目录只读时自动回退到用户目录，
+            // 避免 File::create 报 os error 5 导致一键下载永远失败。
+            let dest_dir = nn::model_install_dir();
+            // 重复下载：任一已扫描目录（主 / 用户回退 / 插件）里已有同名文件就跳过，
+            // 不覆盖用户文件；只看 dest_dir 会在主目录已有该文件时重复下载。
+            let already_there = app.work.nn_models.iter().any(|m| m.file == model.file)
+                || nn::models_dir().0.join(&model.file).exists()
+                || dest_dir.join(&model.file).exists();
+            if already_there {
                 app.toast(trf("模型「{}」已存在，已跳过重复下载", &[&model.name]));
                 app.model_download.status = crate::app::ModelDownloadStatus::Done {
                     id: model.id.clone(),
@@ -210,42 +215,63 @@ pub fn update(app: &mut App, msg: SettingsMessage) -> Task<Message> {
     Task::none()
 }
 
+/// 单个分类按钮：窄屏 chips 模式按内容宽（Shrink），宽屏列表模式撑满（Fill）。
+fn panel_button<'a>(
+    i: usize,
+    label: &'static str,
+    icon_name: &'static str,
+    active: bool,
+    fill: bool,
+) -> Element<'a, Message> {
+    button(
+        row![
+            icon(icon_name, 15.0, if active { INK() } else { TXT2() }),
+            text(tr(label)).size(FS_SM),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::Settings(SettingsMessage::SetPanel(i)))
+    .padding(pad(8.0, 11.0, 8.0, 11.0))
+    .width(if fill { Length::Fill } else { Length::Shrink })
+    .style(nav_btn(active))
+    .into()
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
     let narrow = crate::ui::is_narrow(app);
     let mut nav: iced::widget::Column<'_, Message> = column![].spacing(3);
+    let mut chips: iced::widget::Row<'_, Message> = row![].spacing(6);
     for (i, (label, icon_name)) in PANELS.iter().enumerate() {
         let active = app.settings_panel == i;
-        let ic_color = if active { INK() } else { TXT2() };
-        nav = nav.push(
-            button(
-                row![
-                    icon(icon_name, 15.0, ic_color),
-                    text(crate::core::i18n::tr(label)).size(FS_SM),
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::Settings(SettingsMessage::SetPanel(i)))
-            .padding(pad(8.0, 11.0, 8.0, 11.0))
-            .width(Length::Fill)
-            .style(nav_btn(active)),
-        );
+        // 窄屏改为横向 chips：纵向 10 项会占满 Compact 档的整屏高度，
+        // 把内容区挤到状态栏底下且外层无滚动（内容实质不可达）。
+        if narrow {
+            chips = chips.push(panel_button(i, label, icon_name, active, false));
+        } else {
+            nav = nav.push(panel_button(i, label, icon_name, active, true));
+        }
     }
 
-    let nav_col: Element<'_, Message> = container(column![text(tr("设置分类")).size(FS_XS).color(TXT3()), nav].spacing(8))
-        .padding(pad(14.0, 10.0, 14.0, 10.0))
-        .width(if narrow {
-            Length::Fill
-        } else {
-            Length::Fixed(196.0)
-        })
-        .height(if narrow {
-            Length::Shrink
-        } else {
-            Length::Fill
-        })
+    let nav_col: Element<'_, Message> = if narrow {
+        container(
+            scrollable(chips)
+                .width(Length::Fill)
+                .direction(Direction::Horizontal(Scrollbar::new().width(4).scroller_width(4)))
+                .style(scrollbar_style),
+        )
+        .padding(pad(8.0, 10.0, 8.0, 10.0))
+        .width(Length::Fill)
         .style(panel)
-        .into();
+        .into()
+    } else {
+        container(column![text(tr("设置分类")).size(FS_XS).color(TXT3()), nav].spacing(8))
+            .padding(pad(14.0, 10.0, 14.0, 10.0))
+            .width(Length::Fixed(196.0))
+            .height(Length::Fill)
+            .style(panel)
+            .into()
+    };
 
     let body = match app.settings_panel {
         0 => engine_panel(app),
@@ -536,10 +562,11 @@ fn engine_panel<'a>(app: &'a App) -> Element<'a, Message> {
         }
     }
 
-    // 「重新扫描」提升到模型库卡片头部，仍是原来的 RescanModels 消息
+    // 「重新扫描」提升到模型库卡片头部，仍是原来的 RescanModels 消息；
+    // 扫描进行中禁用按钮并改文案，避免 10s+ 空白被误判卡死或重复触发。
     let rescan_action: Element<'a, Message> = container(
-        button(text(tr("重新扫描")).size(FS_SM))
-            .on_press(Message::Settings(SettingsMessage::RescanModels))
+        button(text(if app.work.scanning { tr("扫描中…") } else { tr("重新扫描") }).size(FS_SM))
+            .on_press_maybe((!app.work.scanning).then_some(Message::Settings(SettingsMessage::RescanModels)))
             .padding(pad(6.0, 12.0, 6.0, 12.0))
             .style(btn_secondary),
     )
@@ -637,8 +664,8 @@ fn plugin_panel<'a>(app: &'a App) -> Element<'a, Message> {
         ),
     ];
     let rescan_action: Element<'a, Message> = container(
-        button(text(tr("重新扫描")).size(FS_SM))
-            .on_press(Message::Settings(SettingsMessage::RescanModels))
+        button(text(if app.work.scanning { tr("扫描中…") } else { tr("重新扫描") }).size(FS_SM))
+            .on_press_maybe((!app.work.scanning).then_some(Message::Settings(SettingsMessage::RescanModels)))
             .padding(pad(6.0, 12.0, 6.0, 12.0))
             .style(btn_secondary),
     )
@@ -700,7 +727,10 @@ fn plugin_panel<'a>(app: &'a App) -> Element<'a, Message> {
         ));
     }
     for m in &catalog {
-        let installed = models_dir.join(&m.file).exists();
+        // 已安装判断：主目录磁盘存在，或已扫描清单里有（含主目录只读时下载
+        // 落盘的回退目录）。下载完成会自动 Rescan，因此这里能立即反映新模型。
+        let installed = models_dir.join(&m.file).exists()
+            || app.work.nn_models.iter().any(|x| x.file == m.file);
         // 右侧控件：按「已安装 / 下载中 / 失败 / 空闲」四种状态切换
         let right: Element<'a, Message> = if installed {
             badge(tr("已就绪"), BadgeKind::Ok)
@@ -961,6 +991,19 @@ fn privacy_panel<'a>(app: &'a App) -> Element<'a, Message> {
 
 fn changelog_panel<'a>() -> Element<'a, Message> {
     let entries: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "0.5.0",
+            "2026-11-29",
+            tr("改进"),
+            &[
+                tr("界面全面响应式治理：统一紧凑/舒适/宽松三档，窄窗口自动折叠侧栏、精简状态栏，浮层与状态栏不再溢出"),
+                tr("窗口启动及屏幕尺寸、缩放变化时自动居中，多显示器与小屏幕下不越界"),
+                tr("修复橡皮擦第一次擦除无效、第二次才生效的问题"),
+                tr("修复安装版（Program Files 只读）下扩展模型下载失败：自动改用可写目录并在完成后重扫"),
+                tr("更新包下载强制 SHA-256 校验并限制源协议，损坏或被篡改的安装包不再落地"),
+                tr("证件照空状态拖放框保持原设计宽度并在内容区居中"),
+            ],
+        ),
         (
             "0.4.9",
             "2026-11-21",

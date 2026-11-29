@@ -15,7 +15,8 @@
 //! ⑤ 里程碑目标：links.json `goal` 配置驱动，默认关闭、整区不渲染
 //! ⑥ 多语言：全部文案走 tr/trf；渠道 label / 目标名由配置自带（可任意语言）
 
-use iced::widget::{button, column, container, mouse_area, row, stack, text, text_input, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, stack, text, text_input, Space};
+use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use std::sync::OnceLock;
 
@@ -198,8 +199,8 @@ fn sec_title(label: &'static str) -> Element<'static, Message> {
 
 /// 打赏浮层：右缘停靠（标题栏下方）直接就位；浮层外点击关闭
 pub fn modal(app: &App) -> Element<'_, Message> {
-    // 浮层宽：固定 360，窄窗钳制
-    let card_w = (app.win_w - 2.0 * BODY_PAD - 12.0).clamp(300.0, 360.0);
+    // 浮层宽：首选 360，窄窗按可用宽钳制（统一口径见 responsive）
+    let card_w = crate::ui::responsive::overlay_width(app.win_w, 360.0);
 
     // 透明拦截层：浮层外点击任意处关闭（不绘制遮罩，页面不被压暗）
     let scrim = mouse_area(
@@ -425,10 +426,17 @@ pub fn modal(app: &App) -> Element<'_, Message> {
     if let Some(sec) = goal_sec {
         body = body.push(divider()).push(sec);
     }
-    let card = container(body.push(divider()).push(footnote))
-        .width(Length::Fixed(card_w))
-        .padding(pad_all(CARD_PAD))
-        .style(card_style);
+    // 卡片内容可能高于短窗口：套垂直滚动 + 高度上限，保证脚注可达而非被窗口裁掉
+    let card = container(
+        scrollable(body.push(divider()).push(footnote).push(Space::new().height(8.0)))
+            .width(Length::Fill)
+            .direction(Direction::Vertical(Scrollbar::new().width(3).scroller_width(3)))
+            .style(scrollbar_style),
+    )
+    .max_height(crate::ui::responsive::overlay_max_height(app.win_h))
+    .width(Length::Fixed(card_w))
+    .padding(pad_all(CARD_PAD))
+    .style(card_style);
 
     // 停靠：右缘、标题栏下方，打开即就位
     container(stack![

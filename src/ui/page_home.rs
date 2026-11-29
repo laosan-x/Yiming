@@ -32,6 +32,16 @@ use crate::ui::widgets::dashed_box;
 /// 104 逻辑 px，故 551 − 104 = 447，两列盒底（含 1px 边框）齐平）。
 const DROP_H: f32 = 447.0;
 
+/// 拖放区高度按档位收紧：447 是 Roomy（双列）下与右列等高的实测值；
+/// 单列模式下右列堆在下方，「等高」失去意义，窄卡里 447 只会留大片空白。
+fn drop_h(tier: crate::ui::LayoutTier) -> f32 {
+    match tier {
+        crate::ui::LayoutTier::Roomy => DROP_H,
+        crate::ui::LayoutTier::Cozy => 380.0,
+        crate::ui::LayoutTier::Compact => 300.0,
+    }
+}
+
 /// 快速预设表（参考 home.js `PRESETS`）：
 /// (lucide 图标, 标题, 副标, 规格索引, 底色索引)
 const PRESETS: &[(&str, &str, &str, usize, usize)] = &[
@@ -271,6 +281,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     // 分步引导当前步骤：None（默认）= 一个引导元素都不渲染；
     // Some 才给目标加高亮描边并在末尾叠气泡 + 透明事件层。
     let g = app.guide_step;
+    // 响应式档位：本页所有断点/尺寸/字号决策的来源（responsive.rs 单一口径）
+    let tier = app.tier();
+    let scale = crate::ui::responsive::type_scale(tier);
 
     /* ── 顶部：标题 / 副标 / 新手引导（参考 `.home-head`：三段全部居中，
     标题→副标 9px、副标→引导 12px；引导是 inline-flex，居中而非右上角） ── */
@@ -281,7 +294,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .color(TXT())
                 .font(bold_font()),
             text(tr("上传一张照片，一键生成透明底图片，证件照智能一键排版，设计师的效率神器。赶快试试吧！"))
-                .size(12.0)
+                .size(12.0 * scale)
                 .color(TXT2()),
             // 副标 → 引导多出的 3px（列间距 9 + 3 = 参考的 margin-top:12px）
             container(
@@ -347,7 +360,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .on_press(Message::Home(HomeMessage::OpenPhoto))
     .padding(0)
     .width(Length::Fill)
-    .height(Length::Fixed(DROP_H))
+    .height(Length::Fixed(drop_h(tier)))
     .style(|_t, _s| button::Style {
         background: None,
         text_color: TXT(),
@@ -392,12 +405,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             .center_y(Length::Fixed(30.0))
                             .style(icon_tile(PANEL_3(), 8.0)),
                         column![
-                            text(tr(title)).size(12.5).color(TXT()).font(bold_font()),
+                            text(tr(title)).size(12.5 * scale).color(TXT()).font(bold_font()),
                             // `.hp-s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`：
-                            // 原生版没有省略号，用「不换行 + 裁切」等效——保证每张卡都是单行等高。
+                            // iced 没有 font metrics，省略号在 Rust 侧按档位字符数预截断
+                            // （responsive::ellipsize），不换行 + clip(true) 兜底保证单行等高。
                             container(
-                                text(tr(sub))
-                                    .size(11.0)
+                                text(crate::ui::responsive::ellipsize(tr(sub), tier))
+                                    .size(11.0 * scale)
                                     .color(TXT3())
                                     .wrapping(text::Wrapping::None),
                             )
@@ -518,14 +532,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
     // 否则 `Limits::resolve` 会让它退化成各自的内在宽度。
     //
     // 响应式：参考项目在窄视口下两列会退化为单列堆叠（`--content-w < 740px`）。
-    // iced 拿不到容器宽，只能用窗口宽估算：减去侧栏（展开 227 / 折叠 75）与
-    // 外壳留白（10×2 + gap 10），得到内容区宽度，<740 时切单列。
-    let est_content_w = app.win_w - if app.nav_collapsed { 105.0 } else { 257.0 };
+    // 内容宽走 ui::content_width 唯一口径（含侧栏自动折叠状态），
+    // 不再本地估算 —— 旧的 257/105 魔法数与 mod.rs 的口径相差 5~10px，
+    // 会造成同一窗口宽度下首页与功能页断点切换时机不一致。
+    let content_w = crate::ui::content_width(app);
     let right_col: Element<'_, Message> =
         container(column![preset_card, state_card, cta].spacing(14))
             .width(Length::Fill)
             .into();
-    let grid: Element<'_, Message> = if est_content_w >= 740.0 {
+    let grid: Element<'_, Message> = if content_w >= 740.0 {
         row![container(start).width(Length::FillPortion(1)), right_col,]
             .spacing(14)
             .width(Length::Fill)
@@ -568,7 +583,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 container(column![head, grid].spacing(26))
                     .max_width(900.0)
                     .width(Length::Fill)
-                    .padding(pad(28.0, 32.0, 28.0, 32.0)),
+                    // Compact 下内容宽 <520，左右各 32 的 padding 要吃掉 64，
+                    // 收窄到 16 给卡片留出实际宽度
+                    .padding(if tier == crate::ui::LayoutTier::Compact {
+                        pad(20.0, 16.0, 20.0, 16.0)
+                    } else {
+                        pad(28.0, 32.0, 28.0, 32.0)
+                    }),
             )
             .width(Length::Fill)
             .align_x(Alignment::Center),
@@ -631,9 +652,14 @@ fn guide_overlay<'a>(app: &'a App, step: usize) -> Element<'a, Message> {
 }
 
 /// 引导说明气泡：徽标 + 标题 + 步数 → 说明 → 进度点 → 操作行
-fn guide_bubble<'a>(_app: &'a App, step: usize) -> Element<'a, Message> {
+fn guide_bubble<'a>(app: &'a App, step: usize) -> Element<'a, Message> {
     let (_, title, desc) = GUIDE_STEPS[step];
     let last = step + 1 >= GUIDE_STEPS.len();
+    // 设计宽 328；内容区放不下时钳到 content_w − 32（两侧各留 16），
+    // 下限 240 保证操作行（跳过 + 上一步 + 下一步）不换行。
+    let bubble_w = 328.0f32
+        .min(crate::ui::content_width(app) - 32.0)
+        .max(240.0);
 
     // 头部：当前步徽标 + 标题 + n/4
     let badge = container(
@@ -736,7 +762,7 @@ fn guide_bubble<'a>(_app: &'a App, step: usize) -> Element<'a, Message> {
         ]
         .spacing(12),
     )
-    .width(iced::Length::Fixed(328.0))
+    .width(iced::Length::Fixed(bubble_w))
     .padding(pad_all(CARD_PAD))
     .style(|_t| container::Style {
         text_color: Some(TXT()),

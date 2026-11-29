@@ -101,9 +101,13 @@ fn get_system_dpi() -> f32 {
     dpi as f32
 }
 
+/// 非 Windows：系统 DPI 用主屏探测的缩放换算（macOS backing scale /
+/// Linux Xft.dpi），探测失败按 96（仅用于日志口径，不参与布局计算）。
 #[cfg(not(windows))]
 fn get_system_dpi() -> f32 {
-    96.0
+    probe_primary_screen()
+        .map(|p| p.phys_w / p.logical_w * 96.0)
+        .unwrap_or(96.0)
 }
 
 /// 主屏逻辑工作区尺寸（逻辑像素）。
@@ -148,54 +152,301 @@ fn clamp_window_size(screen_w: f32, screen_h: f32) -> (f32, f32, f32, f32) {
     (w, h, 1024.0f32.min(avail_w), 640.0f32.min(avail_h))
 }
 
+/// 窗口在显示器内的居中坐标（逻辑像素），供 `Position::SpecificWith` 与运行时
+/// `move_to` 共用。
+///
+/// - 正常情况：四边等距居中。
+/// - 窗口大于显示器（极小屏 / 超大最小尺寸）：`max(0.0)` 把坐标钳到左上角，
+///   避免负坐标把标题栏推到屏幕外导致无法拖动 —— 这正是「避免超出可视区域
+///   且兼容小屏」的关键。多屏时 winit 会在此基础上叠加显示器原点偏移。
+/// - 对任意输入都不产生负坐标，是无副作用的纯函数，便于回归测试。
+fn center_position(window: iced::Size, monitor: iced::Size) -> iced::Point {
+    let x = ((monitor.width - window.width) / 2.0).max(0.0);
+    let y = ((monitor.height - window.height) / 2.0).max(0.0);
+    iced::Point::new(x, y)
+}
+
+/// Dev-only：`COCOLE_WIN_SIZE=700x520` 强制以指定逻辑尺寸（含 min）启动，
+/// 用于在高缩放 / 大屏机器上模拟小屏档位（Compact/Cozy）做视觉验证。
+/// 覆盖生效时跳过 [`correct_size_once`] 的按屏 DPI 校正，否则小窗口会被改回默认尺寸。
+fn win_size_overridden() -> bool {
+    std::env::var("COCOLE_WIN_SIZE").is_ok_and(|s| !s.trim().is_empty())
+}
+
+/// 主屏探测失败时的回退屏幕（逻辑像素）。仅非 Windows 平台使用
+/// （Windows 有 GetSystemMetrics 兜底，见 `initial_window_size`）。
+#[cfg(not(windows))]
+const FALLBACK_SCREEN: (f32, f32) = (1920.0, 1080.0);
+
+/// 主屏探测结果（各平台统一口径）。
+struct ScreenProbe {
+    /// 逻辑像素宽 / 高（主屏缩放下）。
+    logical_w: f32,
+    logical_h: f32,
+    /// 物理像素宽 / 高（供跨屏校正按窗口实测缩放重算逻辑尺寸）。
+    phys_w: f32,
+    phys_h: f32,
+}
+
+/* ═══════════ macOS：CoreGraphics（框架随系统提供，无构建期依赖） ═══════════ */
+
+#[cfg(target_os = "macos")]
+mod screen {
+    //! macOS 主屏探测：CoreGraphics C API 直接声明。
+    use core::ffi::{c_double, c_void};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeRelease(mode: *mut c_void);
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+        /// 逻辑点数（Retina 下 = 物理 / backing scale，正是 winit 的逻辑坐标口径）
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> c_double;
+        fn CGDisplayModeGetHeight(mode: *const c_void) -> c_double;
+    }
+
+    /// 返回 (逻辑宽, 逻辑高, 物理宽, 物理高)。
+    pub(super) fn primary_screen() -> Option<(f32, f32, f32, f32)> {
+        unsafe {
+            let display = CGMainDisplayID();
+            if display == 0 {
+                return None;
+            }
+            let mode = CGDisplayCopyDisplayMode(display);
+            if mode.is_null() {
+                return None;
+            }
+            let (pw, ph, lw, lh) = (
+                CGDisplayModeGetPixelWidth(mode) as f32,
+                CGDisplayModeGetPixelHeight(mode) as f32,
+                CGDisplayModeGetWidth(mode) as f32,
+                CGDisplayModeGetHeight(mode) as f32,
+            );
+            CGDisplayModeRelease(mode);
+            (lw > 0.0 && lh > 0.0 && pw > 0.0 && ph > 0.0).then_some((lw, lh, pw, ph))
+        }
+    }
+}
+
+/* ═══════════ Linux (X11)：运行时 dlopen，无构建期依赖 ═══════════ */
+
+#[cfg(target_os = "linux")]
+mod screen {
+    //! Linux 主屏探测（X11）：运行时 `dlopen("libX11.so.6")` —— 与 winit/x11rb
+    //! 的运行时加载策略一致，不需要 libx11-dev 构建期依赖。Wayland 会话下
+    //! `XOpenDisplay(NULL)` 通常返回空指针（无 X 连接），调用方走回退分支。
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    const RTLD_LAZY: c_int = 0x1;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    /// dlopen 句柄守卫：任意提前返回时也释放。
+    struct Lib(*mut c_void);
+    impl Drop for Lib {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { dlclose(self.0) };
+            }
+        }
+    }
+
+    type XDisplay = c_void;
+
+    /// 解析 `Xft.dpi` 资源值（如 "144" / "96.66"），非法值按 96。
+    fn parse_xft_dpi(raw: &str) -> f64 {
+        raw.trim().parse::<f64>().unwrap_or(96.0)
+    }
+
+    /// 返回 (逻辑宽, 逻辑高, 物理宽, 物理高)。逻辑 = 物理 / (Xft.dpi / 96)。
+    pub(super) fn primary_screen() -> Option<(f32, f32, f32, f32)> {
+        unsafe {
+            let lib = Lib(dlopen(c"libX11.so.6".as_ptr().cast(), RTLD_LAZY));
+            if lib.0.is_null() {
+                return None;
+            }
+
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let sym_name = CString::new($name).ok()?;
+                    let ptr = dlsym(lib.0, sym_name.as_ptr());
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(ptr)
+                }};
+            }
+
+            let x_open_display: unsafe extern "C" fn(*const c_char) -> *mut XDisplay =
+                sym!("XOpenDisplay", _);
+            let x_close_display: unsafe extern "C" fn(*mut XDisplay) = sym!("XCloseDisplay", _);
+            let x_default_screen: unsafe extern "C" fn(*mut XDisplay) -> *mut c_void =
+                sym!("XDefaultScreenOfDisplay", _);
+            let width_of_screen: unsafe extern "C" fn(*mut c_void) -> c_int =
+                sym!("WidthOfScreen", _);
+            let height_of_screen: unsafe extern "C" fn(*mut c_void) -> c_int =
+                sym!("HeightOfScreen", _);
+            let x_get_default: unsafe extern "C" fn(
+                *mut XDisplay,
+                *const c_char,
+                *const c_char,
+            ) -> *const c_char = sym!("XGetDefault", _);
+
+            let dpy = x_open_display(std::ptr::null());
+            if dpy.is_null() {
+                return None; // Wayland / 无 X 会话
+            }
+            let scr = x_default_screen(dpy);
+            let (pw, ph) = (
+                width_of_screen(scr).max(1) as f32,
+                height_of_screen(scr).max(1) as f32,
+            );
+            // Xft.dpi 与 winit X11 后端取缩放是同一数据源；缺省按 96（scale 1.0）
+            let dpi_raw = x_get_default(dpy, c"Xft".as_ptr(), c"dpi".as_ptr());
+            let dpi = if dpi_raw.is_null() {
+                96.0f32
+            } else {
+                parse_xft_dpi(&CStr::from_ptr(dpi_raw).to_string_lossy()) as f32
+            };
+            let scale = (dpi / 96.0).max(1.0);
+            x_close_display(dpy);
+            Some((pw / scale, ph / scale, pw, ph))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_xft_dpi;
+
+        #[test]
+        fn xft_dpi_parsing() {
+            assert_eq!(parse_xft_dpi("144"), 144.0);
+            assert_eq!(parse_xft_dpi(" 96.66 "), 96.66);
+            assert_eq!(parse_xft_dpi("garbage"), 96.0);
+            assert_eq!(parse_xft_dpi(""), 96.0);
+        }
+    }
+}
+
+/* ═══════════ 统一出口 ═══════════ */
+
+/// 探测主屏（逻辑 / 物理 / 缩放）。各平台分支见 [`screen`] 与 Windows 的
+/// [`primary_screen_logical_size`]；探测失败返回 None，调用方回退
+/// [`FALLBACK_SCREEN`]。
+#[cfg(windows)]
+fn probe_primary_screen() -> Option<ScreenProbe> {
+    let dpi = get_system_dpi();
+    let (logical_w, logical_h) = primary_screen_logical_size(dpi)?;
+    let scale = dpi / 96.0;
+    Some(ScreenProbe {
+        logical_w,
+        logical_h,
+        phys_w: logical_w * scale,
+        phys_h: logical_h * scale,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn probe_primary_screen() -> Option<ScreenProbe> {
+    let (logical_w, logical_h, phys_w, phys_h) = screen::primary_screen()?;
+    Some(ScreenProbe {
+        logical_w,
+        logical_h,
+        phys_w,
+        phys_h,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_primary_screen() -> Option<ScreenProbe> {
+    let (logical_w, logical_h, phys_w, phys_h) = screen::primary_screen()?;
+    Some(ScreenProbe {
+        logical_w,
+        logical_h,
+        phys_w,
+        phys_h,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn probe_primary_screen() -> Option<ScreenProbe> {
+    None
+}
+
 /// 启动时按主屏逻辑工作区决定窗口尺寸，不再硬编码居中。
+///
+/// 各平台探测链：
+/// - Windows：`EnumDisplaySettingsW` 物理 ÷ 系统 DPI（见
+///   [`primary_screen_logical_size`]），失败回退 `GetSystemMetrics`；
+/// - macOS：CoreGraphics `CGDisplayModeGetWidth/Height`（点数即逻辑像素）；
+/// - Linux：dlopen libX11，`WidthOfScreen/HeightOfScreen` ÷ `Xft.dpi/96`；
+/// - 其余 / 全部失败：回退 [`FALLBACK_SCREEN`]（1920×1080）。
 fn initial_window_size() -> (f32, f32, f32, f32) {
+    if win_size_overridden() {
+        if let Some((w, h)) = std::env::var("COCOLE_WIN_SIZE")
+            .ok()
+            .as_deref()
+            .and_then(|spec| spec.split_once('x'))
+            .and_then(|(a, b)| {
+                Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
+            })
+        {
+            return (w, h, w.min(1024.0), h.min(640.0));
+        }
+    }
     #[cfg(windows)]
     {
-        let dpi = get_system_dpi();
-        let (screen_w, screen_h) = primary_screen_logical_size(dpi).unwrap_or_else(|| {
-            // 回退：非 DPI-aware 进程下 GetSystemMetrics 返回的就是逻辑像素，
-            // 直接用原值，避免再除一次 scale 把窗口算得过小。
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-            };
-            (
-                unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32,
-                unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32,
-            )
-        });
+        let (screen_w, screen_h) = probe_primary_screen()
+            .map(|p| (p.logical_w, p.logical_h))
+            .unwrap_or_else(|| {
+                // 回退：非 DPI-aware 进程下 GetSystemMetrics 返回的就是逻辑像素，
+                // 直接用原值，避免再除一次 scale 把窗口算得过小。
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+                };
+                (
+                    unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32,
+                    unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32,
+                )
+            });
         clamp_window_size(screen_w, screen_h)
     }
     #[cfg(not(windows))]
     {
-        clamp_window_size(1920.0, 1080.0)
+        match probe_primary_screen() {
+            Some(p) => clamp_window_size(p.logical_w, p.logical_h),
+            None => {
+                dpi_log(&format!(
+                    "主屏探测失败，回退 {}x{}",
+                    FALLBACK_SCREEN.0, FALLBACK_SCREEN.1
+                ));
+                clamp_window_size(FALLBACK_SCREEN.0, FALLBACK_SCREEN.1)
+            }
+        }
     }
 }
 
-/// 按「窗口实际所在屏」的 DPI 重新校正初始尺寸。
+/// 按「窗口实际所在屏」的缩放重新校正初始尺寸。
 ///
-/// `initial_window_size()` 只能用主屏 DPI（`GetDpiForSystem`）：窗口由 Windows
-/// 决定初始位置，若它落在另一块不同缩放的显示器上，初始尺寸就会按错误的缩放算。
-/// 拿到窗口实测 `scale_factor`（由 `window::scale_factor(id)` 提供，反映窗口所在屏）
-/// 后，用主屏物理分辨率按该缩放重算逻辑尺寸，即可得到与当前屏匹配的目标尺寸。
+/// `initial_window_size()` 只能用主屏的缩放（Windows 系统 DPI / macOS backing
+/// scale / Linux Xft.dpi）：窗口由系统决定初始位置，若它落在另一块不同缩放的
+/// 显示器上，初始尺寸就会按错误的缩放算。拿到窗口实测 `scale_factor`（由
+/// `window::scale_factor(id)` 提供，反映窗口所在屏）后，用主屏**物理**分辨率按
+/// 该缩放重算逻辑尺寸，即可得到与当前屏匹配的目标尺寸。
 ///
 /// 返回值仅在「重算结果与当前尺寸差得足够明显」时才有意义——调用方据此决定
 /// 是否真的 resize，避免每次跨屏拖动都把用户手动调整过的窗口尺寸强行改回去。
-#[cfg(windows)]
 fn corrected_window_size(current_scale: f32) -> Option<(f32, f32, f32, f32)> {
-    let primary_dpi = get_system_dpi();
-    let (phys_w, phys_h) = primary_screen_logical_size(primary_dpi).map(|(w, h)| {
-        let s = primary_dpi / 96.0;
-        (w * s, h * s)
-    })?;
+    let probe = probe_primary_screen()?;
     // 用窗口实测缩放把物理尺寸换算成「窗口所在屏」的逻辑像素
     let scale = current_scale.max(0.5);
-    Some(clamp_window_size(phys_w / scale, phys_h / scale))
-}
-
-#[cfg(not(windows))]
-fn corrected_window_size(_current_scale: f32) -> Option<(f32, f32, f32, f32)> {
-    None
+    Some(clamp_window_size(probe.phys_w / scale, probe.phys_h / scale))
 }
 
 /// 首次拿到窗口实测缩放时，按「窗口实际所在屏」的正确 DPI 校正初始尺寸。
@@ -207,7 +458,7 @@ fn corrected_window_size(_current_scale: f32) -> Option<(f32, f32, f32, f32)> {
 /// 窗口，再次跨屏拖动时不应被强行覆盖。若缩放先于窗口 Id 到达（`win_id` 仍为
 /// None），则保持未校正状态，等 `WinIdResolved` 里再补一次。
 fn correct_size_once<M: 'static>(app: &mut App, scale: f32) -> Task<M> {
-    if app.dpi_size_corrected {
+    if app.dpi_size_corrected || win_size_overridden() {
         return Task::none();
     }
     let Some(id) = app.win_id else {
@@ -228,6 +479,22 @@ fn correct_size_once<M: 'static>(app: &mut App, scale: f32) -> Task<M> {
         window::resize(id, iced::Size::new(target_w, target_h)),
         window::set_min_size(id, Some(iced::Size::new(min_w, min_h))),
     ])
+}
+
+/// 把窗口重新居中到其所在显示器。
+///
+/// 查询窗口所在显示器的逻辑尺寸（由 winit 按该显示器缩放换算，口径与
+/// `Position::SpecificWith` 一致），回传后在 `MonitorSizeFetched` 里用
+/// `center_position` 算出坐标并 `move_to`。在窗口尺寸变化 / 缩放变化时
+/// 调用，保证窗口始终居中且不越界。最大化状态由消息处理侧跳过。
+fn recenter_window(app: &App) -> Task<Message> {
+    let Some(id) = app.win_id else {
+        return Task::none();
+    };
+    let (w, h) = (app.win_w, app.win_h);
+    window::monitor_size(id).map(move |monitor| {
+        Message::MonitorSizeFetched(monitor.map(|size| (w, h, size)))
+    })
 }
 
 
@@ -321,6 +588,9 @@ pub struct App {
     /// 是否已完成「按窗口所在屏 DPI 校正初始尺寸」。
     /// 只做一次：校正后用户可能手动调整窗口，再次跨屏不该把尺寸强行改回去。
     pub dpi_size_corrected: bool,
+    /// 用户本会话内手动切换过侧栏（ToggleNav）。置位后 Compact 档的
+    /// 「自动折叠」不再覆盖用户选择 —— 避免手动展开后被自动打回。
+    pub nav_manual: bool,
     /// 打赏弹窗展开中
     pub sponsor_open: bool,
     /// 选中的建议金额（元；打赏弹窗提示文案用）
@@ -373,6 +643,8 @@ pub struct WorkState {
     pub export_seq: u64,
     /// 图片载入中（解码阶段；busy = 抠图阶段）——驱动载入遮罩
     pub loading: bool,
+    /// 模型扫描中（设置页/启动后台扫描；10s+ 时给按钮反馈，避免误判卡死）
+    pub scanning: bool,
     /// 旋转 spinner 帧计数（时间订阅驱动，仅载入/处理期间递增）
     pub frame: f32,
     /// 重算取消令牌：高频拖动滑块时新请求使旧后台线程提前退出（防线程堆积）
@@ -476,6 +748,7 @@ impl Default for WorkState {
             exporting: false,
             export_seq: 0,
             loading: false,
+            scanning: false,
             frame: 0.0,
             matte_cancel_tx,
             matte_cancel_rx,
@@ -839,6 +1112,25 @@ impl Default for ModelDownloadState {
 /* ═════════════════ 启动 ═════════════════ */
 
 impl App {
+    /// 生效的侧栏折叠状态。
+    ///
+    /// Compact 档（展开口径下内容宽 < 520）默认自动折叠；用户手动切换过
+    /// （`nav_manual`）后以用户为准。判定必须用**展开口径**：若用折叠后的
+    /// 宽度判定，折叠会让内容变宽、可能跳回 Cozy 档，视图又在展开/折叠间
+    /// 来回震荡。
+    pub fn effective_nav_collapsed(&self) -> bool {
+        if self.nav_manual {
+            return self.nav_collapsed;
+        }
+        let expanded_w = crate::ui::responsive::content_width(self.win_w, false);
+        self.nav_collapsed || crate::ui::responsive::tier(expanded_w) == crate::ui::LayoutTier::Compact
+    }
+
+    /// 当前布局档位（Compact / Cozy / Roomy）。
+    pub fn tier(&self) -> crate::ui::LayoutTier {
+        crate::ui::tier(self)
+    }
+
     pub fn boot() -> (Self, Task<Message>) {
         let t0 = std::time::Instant::now();
         let config = Config::load();
@@ -918,6 +1210,7 @@ impl App {
             win_id: None,
             win_maximized: false,
             win_frame_fixed: false,
+            nav_manual: false,
             dpi_size_corrected: false,
             sponsor_open: false,
             sponsor_amount: 9.9,
@@ -1379,6 +1672,8 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ToggleNav => {
             app.nav_collapsed = !app.nav_collapsed;
+            // 用户手动介入后，Compact 档不再自动折叠（见 effective_nav_collapsed）
+            app.nav_manual = true;
             app.persist();
             Task::none()
         }
@@ -1392,7 +1687,10 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
             };
             // 圆角 / 阴影尚未恢复成功时随 resize 重试（窗口早期可能尚未就绪）
             let frame = fix_window_frame(app);
-            Task::batch([maximize, frame])
+            // 响应式居中：尺寸变化后重新居中（含最小化还原、DPI 校正 resize）。
+            // 用 monitor_size 回传的真实显示器尺寸，避免早期 DPI 探测偏差。
+            let recenter = recenter_window(app);
+            Task::batch([maximize, frame, recenter])
         }
         Message::WinIdResolved(id) => {
             app.win_id = id;
@@ -1407,14 +1705,42 @@ fn dispatch(app: &mut App, message: Message) -> Task<Message> {
                 None => Task::none(),
             };
             let frame = fix_window_frame(app);
-            Task::batch([maximize, scale, frame])
+            // 启动兜底居中：SpecificWith 已处理大多数平台；这里再查一次显示器
+            // 尺寸重居中，兼容 SpecificWith 未被应用的平台，并覆盖初始尺寸被
+            // DPI 校正改变的情形（校正 resize 后还会由 WinResized 再居中一次）。
+            let recenter = recenter_window(app);
+            Task::batch([maximize, scale, frame, recenter])
         }
         Message::ScaleChanged(scale) => {
-            if (app.scale_factor - scale).abs() > 0.001 {
+            let changed = (app.scale_factor - scale).abs() > 0.001;
+            if changed {
                 dpi_log(&format!("scale factor {} -> {}", app.scale_factor, scale));
                 app.scale_factor = scale;
             }
-            correct_size_once(app, scale)
+            // DPI / 分辨率 / 跨屏变化：校正尺寸 + 重新居中。
+            // 跨屏时 dpi_size_corrected 已置位、不再改尺寸，但重居中仍要执行，
+            // 让窗口在新显示器里保持居中。
+            let size_fix = correct_size_once(app, scale);
+            let recenter = recenter_window(app);
+            Task::batch([size_fix, recenter])
+        }
+        Message::MonitorSizeFetched(payload) => {
+            let Some((w, h, monitor)) = payload else {
+                return Task::none(); // 显示器尺寸查询失败：保留当前位置
+            };
+            let Some(id) = app.win_id else {
+                return Task::none();
+            };
+            // 最大化窗口的位置由系统管理，move_to 会破坏最大化布局
+            if app.win_maximized {
+                return Task::none();
+            }
+            let pos = center_position(iced::Size::new(w, h), monitor);
+            dpi_log(&format!(
+                "窗口重居中 {:.0}x{:.0} 于显示器 {:.0}x{:.0} -> ({:.0}, {:.0})",
+                w, h, monitor.width, monitor.height, pos.x, pos.y
+            ));
+            window::move_to(id, pos)
         }
         Message::WinFrameFixed(ok) => {
             app.win_frame_fixed = ok;
@@ -1708,7 +2034,7 @@ pub fn subscription(app: &App) -> iced::Subscription<Message> {
     });
 
     // 旋转 spinner 驱动：仅载入/处理期间激活（空闲时订阅不存在，零开销）
-    let spinner = if app.work.loading || app.work.busy || app.work.exporting || app.id.loading || app.id.busy {
+    let spinner = if app.work.loading || app.work.busy || app.work.exporting || app.work.scanning || app.id.loading || app.id.busy {
         iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::SpinnerTick)
     } else {
         iced::Subscription::none()
@@ -1868,18 +2194,26 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
     }
     // 更新对话框：最高层模态（盖在提示条之上）
     if app.updater.dialog_open {
-        content_area = content_area.push(ui::dialog_update::modal(&app.updater));
+        content_area = content_area.push(ui::dialog_update::modal(&app.updater, app.win_w, app.win_h));
     }
     // 打赏弹窗：最高层（窗口控制仍可点，标题栏在 stack 之外）
     if app.sponsor_open {
         content_area = content_area.push(ui::dialog_sponsor::modal(app));
     }
-    let body = row![nav, content_area].spacing(theme::BODY_GAP);
+    // Compact 档收紧外壳留白与面板间距（10 → 6），给内容区让出宽度。
+    // 注意：档位判定用标准口径（BODY_PAD=10），实际渲染收紧后内容会比
+    // 估算宽 8px —— 误差方向是「更宽」，只会更宽松不会溢出。
+    let (chrome_pad, chrome_gap) = if app.tier() == crate::ui::LayoutTier::Compact {
+        (6.0, 6.0)
+    } else {
+        (theme::BODY_PAD, theme::BODY_GAP)
+    };
+    let body = row![nav, content_area].spacing(chrome_gap);
 
     // 外壳 `.body`：四周 10px 留白（padding），面板之间 10px 间距（gap）；
     // 状态栏作为底部浮卡，左 / 右 / 下 10px 外边距由这里统一给出。
     let root = match statusbar {
-        Some(sb) => column![body, sb].spacing(theme::BODY_GAP),
+        Some(sb) => column![body, sb].spacing(chrome_gap),
         None => column![body],
     };
 
@@ -1888,7 +2222,7 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
     let main_area = iced::widget::container(root)
         .width(iced::Length::Fill)
         .height(iced::Length::Fill)
-        .padding(theme::BODY_PAD)
+        .padding(chrome_pad)
         .style(theme::app_bg);
 
     iced::widget::column![titlebar, main_area]
@@ -1969,8 +2303,11 @@ pub fn msg_center_panel(app: &App) -> iced::Element<'_, Message> {
     ]
     .align_y(iced::Alignment::Center);
 
-    // 浮层卡片：停靠尺寸（小面板而非整屏模态），随窗口高度钳制
-    let panel_h = (app.win_h * 0.52).clamp(320.0, 520.0);
+    // 浮层卡片：停靠尺寸（小面板而非整屏模态），随窗口高度钳制；
+    // 再与浮层通用高度上限取小，极短窗口下不越过窗口下边缘。
+    let panel_h = (app.win_h * 0.52)
+        .clamp(320.0, 520.0)
+        .min(crate::ui::responsive::overlay_max_height(app.win_h));
 
     // 透明关闭层：点击浮层外的任意区域关闭——不绘制背景，页面保持可见可读
     let catcher = mouse_area(
@@ -1992,7 +2329,7 @@ pub fn msg_center_panel(app: &App) -> iced::Element<'_, Message> {
         ]
         .spacing(12),
     )
-    .width(iced::Length::Fixed(360.0))
+    .width(iced::Length::Fixed(crate::ui::responsive::overlay_width(app.win_w, 360.0)))
     .height(iced::Length::Fixed(panel_h))
     .padding(theme::pad_all(theme::CARD_PAD))
     .style(|_t| iced::widget::container::Style {
@@ -2046,8 +2383,11 @@ pub fn window_settings() -> window::Settings {
         // 按屏幕逻辑工作区钳制：高缩放 / 小屏下不再出现标题栏或侧栏被裁
         size: iced::Size::new(w, h),
         min_size: Some(iced::Size::new(min_w, min_h)),
-        // 由 Windows 负责初始位置；Centered 在缩放混合的多屏环境会算错原点
-        position: window::Position::Default,
+        // 响应式居中：winit 在窗口创建时把真实显示器逻辑分辨率传给
+        // center_position，并自动叠加多屏原点偏移。相比自带 Centered，这里
+        // 额外钳制了越界（窗口 > 显示器时贴左上角），且不受进程早期 DPI
+        // 探测不准影响（早期 GetSystemMetrics 可能返回虚拟化值）。
+        position: window::Position::SpecificWith(center_position),
         icon: window_icon(),
         // 隐藏系统原生标题栏，改用 shell::titlebar 自绘（拖动/双击最大化/窗口控制
         // 经 TitlebarMessage 驱动；边缘缩放由 winit 对无装饰+resizable 窗口的原生
@@ -2154,6 +2494,42 @@ fn window_icon() -> Option<window::Icon> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 正常居中：窗口小于显示器时四边等距。
+    #[test]
+    fn center_position_centers_window_in_monitor() {
+        let p = center_position(iced::Size::new(1000.0, 600.0), iced::Size::new(1920.0, 1080.0));
+        assert_eq!(p.x, 460.0);
+        assert_eq!(p.y, 240.0);
+    }
+
+    /// 小屏 / 窗口大于显示器：坐标钳到 0，绝不产生负坐标（否则标题栏被推出
+    /// 屏幕外无法拖动）。这是「避免超出可视区域 + 兼容小屏」的核心保证。
+    #[test]
+    fn center_position_clamps_to_top_left_when_window_exceeds_monitor() {
+        let p = center_position(iced::Size::new(1440.0, 900.0), iced::Size::new(800.0, 600.0));
+        assert_eq!(p.x, 0.0);
+        assert_eq!(p.y, 0.0);
+
+        // 仅一边越界：越界边钳 0，另一边仍居中
+        let p2 = center_position(iced::Size::new(1024.0, 400.0), iced::Size::new(800.0, 600.0));
+        assert_eq!(p2.x, 0.0);
+        assert_eq!(p2.y, 100.0);
+    }
+
+    /// 奇数像素差：浮点数居中向下取整由 winit 的 to_physical 处理，这里
+    /// 只需保证结果为有限非负值。
+    #[test]
+    fn center_position_handles_odd_and_zero_sizes() {
+        let p = center_position(iced::Size::new(1001.0, 601.0), iced::Size::new(1920.0, 1080.0));
+        assert!(p.x.is_finite() && p.y.is_finite());
+        assert!(p.x >= 0.0 && p.y >= 0.0);
+
+        // 零尺寸显示器（查询异常边界）：不得 NaN / 负坐标
+        let z = center_position(iced::Size::new(800.0, 600.0), iced::Size::new(0.0, 0.0));
+        assert_eq!(z.x, 0.0);
+        assert_eq!(z.y, 0.0);
+    }
 
     /// 回归：换图必须一次调用同时推进世代、通知取消、复位 busy。
     /// 旧帧 seq=7 与当前世代不再相等，MaskDone 会整包丢弃。

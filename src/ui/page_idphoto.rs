@@ -1486,11 +1486,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(8)
         .align_x(Alignment::Center);
+        // 宽度保持原设计 460（仅在窄内容区收缩），只改变位置、不改尺寸。
+        let drop_w = crate::ui::responsive::idphoto_drop_width(
+            app.win_w,
+            app.effective_nav_collapsed(),
+        );
         let dropzone = button(
             container(dashed_box(drop_inner, drop_border, R_PANEL, None))
-                .width(Length::Fixed(460.0))
+                .width(Length::Fixed(drop_w))
                 .height(Length::Fixed(200.0)),
         )
+        // Button::new 会继承子节点 size_hint → width = Fill，按钮铺满整列，
+        // 可见虚线框却仍贴左；按钮本身也显式 Fixed 到同一宽度，居中才同轴。
+        .width(Length::Fixed(drop_w))
         .on_press(Message::IdPhoto(IdMessage::OpenPhoto))
         .padding(0)
         .style(|_t, _s| button::Style {
@@ -1557,11 +1565,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     // 批量队列已移入右侧侧栏的 scrollable 里，不再作为 page_col 的第三个
     // 兄弟节点 —— 队列再多也不会挤占左侧预览舞台的高度。
+    // 必须显式 Fill：Column 默认宽度是 Shrink，会把整列压到最宽子元素
+    // （空状态提示文案）的宽度，导致空状态里的 center_x 只在窄列内居中，
+    // 视觉上拖放框贴左、右侧大片留白。撑满后居中以整个内容区为基准。
     let page_col = column![
         container(head).padding(pad(22.0, 24.0, 12.0, 24.0)),
         container(body).padding(pad(0.0, 24.0, 24.0, 24.0)),
     ]
-    .spacing(10);
+    .spacing(10)
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     let base = container(page_col)
         .width(Length::Fill)

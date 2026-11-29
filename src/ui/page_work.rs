@@ -602,12 +602,15 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
             // 扫描会为每个 .onnx 调用 commit_from_file（完整加载权重读输入
             // 尺寸），目录里有 490MB 第三方模型时可达 10s+；放到阻塞线程池，
             // UI 线程只负责发任务与收结果，不再冻结。
+            // scanning 标志驱动 spinner + 禁用重扫按钮，避免 10s 空白被误判卡死。
+            app.work.scanning = true;
             return blocking_task(
                 move || crate::core::nn::scan(plugin_dir.as_deref()),
                 |r| Message::Work(WorkMessage::ModelsScanned(r)),
             );
         }
         WorkMessage::ModelsScanned(payload) => {
+            app.work.scanning = false;
             let Some((dir, models)) = payload else {
                 app.toast_err(tr("模型扫描线程异常退出"));
                 return Task::none();
@@ -866,6 +869,10 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
 
         /* ── 画布交互 ── */
         WorkMessage::StagePress { screen, img: p, bounds } => {
+            // 兜底：上一笔涂抹若因松手/离开事件双双丢失而未提交（窗口失焦、
+            // Alt-Tab 切换是典型场景），在本次按下前补一次合成，避免那一笔
+            // 改了 mask 却永远不显示。与本次 press 的 task 合并返回。
+            let pending = commit_pending_stroke(app);
             app.work.stage = bounds;
             // ── 对比模式：分割线热区拖拽优先于一切工具（参考项目 isOnCompareHandle
             //    语义：否则「选了移动工具就拖不动分割线」「画笔在分割线上乱涂」）。
@@ -883,7 +890,7 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                     app.work.drag = Some(Drag::Pan);
                     app.work.drag_from = Some(screen);
                 }
-                return Task::none();
+                return pending;
             }
             match app.work.tool {
                 Tool::Pan => {
@@ -957,10 +964,12 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                         if let Some(c) = app.work.crop {
                             let r = c.normalize();
                             if r.w > 4.0 && r.h > 4.0 {
-                                return crop_confirm(app);
+                                // 与兜底提交并发调度；crop_confirm 的 refresh_seq
+                                // 更大，其合成结果（含上一笔涂抹的最终 mask）胜出
+                                return Task::batch([pending, crop_confirm(app)]);
                             }
                         }
-                        return Task::none();
+                        return pending;
                     }
                     
                     // 记录本次点击，用于下次双击检测
@@ -989,7 +998,7 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
                 }
                 Tool::Auto => {}
             }
-            return Task::none();
+            return pending;
         }
         WorkMessage::StageMove { screen, img: p, bounds } => {
             app.work.stage = bounds;
@@ -1236,7 +1245,9 @@ pub fn update(app: &mut App, msg: WorkMessage) -> Task<Message> {
             app.work.brush_cursor = None;
             app.work.picker_at = None;
             app.work.picker_hover = None;
-            return Task::none();
+            // 兜底：光标划出画布时若 drag 还停在 Paint（松手事件丢失），
+            // 在这里补提交，避免这一笔改了 mask 却永远不合成。
+            return commit_pending_stroke(app);
         }
 
         /* ── 批量 ── */
@@ -1606,6 +1617,23 @@ fn refresh_result_async(app: &mut App) -> Task<Message> {
             }))
         },
     )
+}
+
+/// 兜底提交：若当前有「未提交的涂抹」（drag 仍为 Paint，说明松手事件丢失，
+/// mask 已改却从未合成），在这里补一次合成并清状态。
+///
+/// 与 `StageRelease` 的正常提交严格互斥：两者都先清 drag，谁先清谁负责提交，
+/// 不会重复合成。配合 canvas 层「release 不依赖坐标」的修复，任何路径都不会
+/// 漏掉提交 —— 这是「第一次擦除无效、第二次才生效」的第二道防线。
+fn commit_pending_stroke(app: &mut App) -> Task<Message> {
+    if app.work.drag != Some(Drag::Paint) {
+        return Task::none();
+    }
+    // 先清状态再提交，保证幂等：StageRelease / 下一次兜底都不会再提交这一笔
+    app.work.drag = None;
+    app.work.drag_from = None;
+    app.work.last_paint = None;
+    refresh_result_async(app)
 }
 
 /// 画笔落点：keep → 255，erase → 0，按硬度做软边
@@ -2195,8 +2223,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         )
     };
     // 画布区域：载入/处理中时，加载动画只在画布内居中显示
-    let stage_area: Element<'_, Message> = if w.busy || w.loading || w.exporting {
-        let (t, sub): (&'static str, &'static str) = if w.loading {
+    let stage_area: Element<'_, Message> = if w.busy || w.loading || w.exporting || w.scanning {
+        let (t, sub): (&'static str, &'static str) = if w.scanning {
+            (tr("正在扫描模型…"), "")
+        } else if w.loading {
             (tr("正在载入图片…"), "")
         } else if w.exporting {
             (tr("正在导出…"), "")

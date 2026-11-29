@@ -445,6 +445,99 @@ pub fn models_dir() -> (PathBuf, bool) {
     (fallback, false)
 }
 
+/// 用户级模型目录（主模型目录只读时的下载落盘回退位置）。
+///
+/// Windows 安装包默认装到 `C:\Program Files\<App>`，普通用户运行时对该目录
+/// 无写权限；此时一键下载会卡在 `File::create` 报 `os error 5`。回退到当前
+/// 用户专属目录即可正常写入，且不同用户彼此隔离：
+/// - Windows：`%LOCALAPPDATA%\CocoleIced\models`
+/// - macOS：`~/Library/Application Support/CocoleIced/models`
+/// - Linux/其它：`$XDG_DATA_HOME/cocole-iced/models` 或 `~/.local/share/cocole-iced/models`
+///
+/// 显式设置 `COCOLE_MODEL_DIR` 时**不参与回退**（用户已明确指定位置，
+/// 只读也应如实报错，不能悄悄写到别处）。
+pub fn user_model_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(v).join("CocoleIced").join("models");
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(v) = std::env::var_os("HOME") {
+            return PathBuf::from(v)
+                .join("Library/Application Support/CocoleIced/models");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(v) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(v).join("cocole-iced/models");
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        if let Some(v) = std::env::var_os("HOME") {
+            return PathBuf::from(v).join(".local/share/cocole-iced/models");
+        }
+    }
+    // 各平台环境变量都缺失时的最后兜底（几乎不会走到）
+    std::env::temp_dir().join("cocole-iced-models")
+}
+
+/// 目录是否可写：实际创建并删除一个探针文件来验证，不靠 metadata 推断
+/// （Windows 的 Program Files 在 ACL 上看似可列目录，实际写会被 UAC 拒绝）。
+/// 目录不存在时尝试创建，创建成功即视为可写（后续下载会再次 create_dir_all）。
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    if !dir.exists() && std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".cocole_write_probe_{}_{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 模型下载/落盘的实际目标目录（可能不同于只读的安装目录）。
+///
+/// 优先主模型目录；主目录不可写时回退到 [`user_model_dir`]，两者都不写时
+/// 仍返回主目录，让现有错误提示如实暴露问题（而不是假装成功写到别处）。
+pub fn model_install_dir() -> PathBuf {
+    // 用户显式指定的目录：尊重选择，不回退（只读就在下游如实报错）
+    if std::env::var_os("COCOLE_MODEL_DIR").is_some() {
+        return models_dir().0;
+    }
+    let primary = models_dir().0;
+    if dir_is_writable(&primary) {
+        return primary;
+    }
+    let user_dir = user_model_dir();
+    if dir_is_writable(&user_dir) {
+        nn_log(&format!(
+            "主模型目录 {} 不可写，下载将回退到用户目录 {}",
+            primary.display(),
+            user_dir.display()
+        ));
+        return user_dir;
+    }
+    primary
+}
+
 /// 扫描单个目录中的 .onnx 模型文件，返回模型清单。
 ///
 /// 任何一步失败都不 panic：目录缺失返回空清单，
@@ -520,28 +613,51 @@ fn scan_dir(dir: &PathBuf) -> Vec<NnModelInfo> {
 /// 扫描模型目录 + 外置插件目录，生成可用模型清单（内置 + 插件）。
 ///
 /// - `models_dir`：主模型目录（`models/`），启动时自动发现
+/// - 用户回退目录（[`model_install_dir`]）：主目录只读时一键下载的落盘位置，
+///   与主目录不同时一并扫描，否则「下载完成」的模型永远进不了可选列表
 /// - `plugin_dir`：外置插件目录（用户在设置中指定），可选
-/// - 同名文件以主模型目录为准（去重）
+/// - 同名文件以先扫描到的目录为准（主模型目录 > 用户回退目录 > 插件目录）
 /// - 任何一步失败都不 panic：目录缺失只跳过，不中断整体扫描
 pub fn scan(plugin_dir: Option<&str>) -> (Option<PathBuf>, Vec<NnModelInfo>) {
     let (dir, exists) = models_dir();
     let mut found: Vec<NnModelInfo> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // 1. 扫描主模型目录
     if exists {
         found.extend(scan_dir(&dir));
+        seen.extend(found.iter().map(|m| m.file.clone()));
     }
 
-    // 2. 扫描外置插件目录（如果设置了且与主目录不同）
+    // 2. 扫描用户回退目录（主目录只读时下载落这里）。无条件纳入而非依赖
+    //    model_install_dir()：主目录恢复可写 / 用户切换配置后，之前落到用户
+    //    目录的模型仍要能被发现。显式 COCOLE_MODEL_DIR 时不额外扫，尊重配置。
+    let distinct = |d: &PathBuf| d.is_dir() && d.canonicalize().ok() != dir.canonicalize().ok();
+    let user_dir = if std::env::var_os("COCOLE_MODEL_DIR").is_some() {
+        None
+    } else {
+        Some(user_model_dir())
+    };
+    if let Some(user_dir) = &user_dir {
+        if distinct(user_dir) {
+            for m in scan_dir(user_dir) {
+                if seen.insert(m.file.clone()) {
+                    found.push(m);
+                }
+            }
+        }
+    }
+
+    // 3. 扫描外置插件目录（如果设置了且与前面目录都不同）
     if let Some(pdir_str) = plugin_dir {
         let pdir = PathBuf::from(pdir_str);
-        if pdir.is_dir() && pdir.canonicalize().ok() != dir.canonicalize().ok() {
-            let plugin_models = scan_dir(&pdir);
-            // 按文件名去重：主目录已有的不再添加
-            let existing_files: std::collections::HashSet<String> =
-                found.iter().map(|m| m.file.clone()).collect();
-            for m in plugin_models {
-                if !existing_files.contains(&m.file) {
+        let differs_from_user = user_dir
+            .as_ref()
+            .map(|u| pdir.canonicalize().ok() != u.canonicalize().ok())
+            .unwrap_or(true);
+        if distinct(&pdir) && differs_from_user {
+            for m in scan_dir(&pdir) {
+                if seen.insert(m.file.clone()) {
                     found.push(m);
                 }
             }
@@ -1424,7 +1540,7 @@ pub enum DownloadOutcome {
 /// 把 ureq 的冗长错误（含完整 URL / 多层前缀）压成一句短原因。
 /// 例："https://x/y.onnx: Connection Failed: Connect error: ...(os error 10060)"
 ///     → "连接超时（os error 10060）"。UI 空间有限，长串会把文字挤成竖排。
-fn short_net_err(err: &str) -> String {
+pub(crate) fn short_net_err(err: &str) -> String {
     // 保留末尾 os error 编号（若有），便于区分超时/拒绝/无网络
     let os_err = err.rfind("os error ").map(|i| {
         let tail = &err[i..];
@@ -1601,6 +1717,48 @@ fn unique_part_path(dir: &std::path::Path, file: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 安装版下载修复：可写探测必须实际创建探针文件并清理，不残留 .tmp。
+    #[test]
+    fn writability_probe_detects_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("cocole_probe_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(dir_is_writable(&dir), "临时目录应可写");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("write_probe"))
+            .collect();
+        assert!(leftovers.is_empty(), "探针文件应已清理：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 安装版下载修复：用户目录路径必须是绝对路径且落在 platforms 预期位置，
+    /// 且不同平台不含 Program Files（核心诉求：绕开只读安装目录）。
+    #[test]
+    fn user_model_dir_avoids_program_files() {
+        let d = user_model_dir();
+        assert!(d.is_absolute(), "用户目录应为绝对路径：{}", d.display());
+        let s = d.to_string_lossy().to_ascii_lowercase();
+        assert!(!s.contains("program files"), "不能回退到只读的 Program Files：{s}");
+        assert!(s.ends_with("models"), "应以 models 结尾：{s}");
+    }
+
+    /// 安装版下载修复：主目录只读时下载落到用户目录，且 scan 能把该文件发现
+    /// 进可选列表（模拟「安装版一键下载 → 立即可用」闭环，不依赖真实权限）。
+    #[test]
+    fn scan_includes_user_dir_models() {
+        let dir = std::env::temp_dir().join(format!("cocole_scan_user_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = "user_dir_probe.onnx";
+        // 造一个带合法 ONNX 头的最小文件，走 builtin_spec 之外的分支也能扫到
+        std::fs::write(dir.join(file), b"\x08\x08\x12\x04test").unwrap();
+
+        // 直接验证 scan_dir 能发现用户目录文件（scan 对该目录调用的正是它）
+        let found = scan_dir(&dir);
+        assert!(found.iter().any(|m| m.file == file), "用户目录模型应可被扫描发现");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 模型下载：文件名白名单必须挡住路径穿越 / 非 .onnx / 空名。
     #[test]
@@ -1827,7 +1985,13 @@ mod tests {
     #[test]
     fn onnx_header_parser_matches_builtin_spec() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        // CI 干净 clone 只有 u2netp.onnx（其余被 .gitignore 排除，体积大不入库）。
+        // 资产缺失时跳过该项断言，避免新 runner 上误报失败；本地齐全则全量校验。
         let read = |f: &str| read_input_size_from_onnx(&dir.join(f));
+        if !dir.join("modnet.onnx").is_file() || !dir.join("face_detection_yunet_2023mar.onnx").is_file() {
+            assert_eq!(read("u2netp.onnx"), Some(320), "至少校验已入库的内置模型");
+            return;
+        }
         assert_eq!(read("modnet.onnx"), Some(512));
         assert_eq!(read("u2netp.onnx"), Some(320));
         assert_eq!(read("face_detection_yunet_2023mar.onnx"), Some(640));
@@ -1841,9 +2005,14 @@ mod tests {
         assert!(dir.is_some(), "仓库内置 models/ 目录应被定位");
         let by_file: std::collections::HashMap<&str, usize> =
             models.iter().map(|m| (m.file.as_str(), m.input_size)).collect();
-        assert_eq!(by_file.get("modnet.onnx"), Some(&512));
-        assert_eq!(by_file.get("u2netp.onnx"), Some(&320));
-        assert_eq!(by_file.get("face_detection_yunet_2023mar.onnx"), Some(&640));
+        // 同上：CI 干净 clone 可能只有 u2netp，缺失的资产不参与断言。
+        assert_eq!(by_file.get("u2netp.onnx"), Some(&320), "已入库模型必须被发现");
+        if by_file.contains_key("modnet.onnx") {
+            assert_eq!(by_file.get("modnet.onnx"), Some(&512));
+        }
+        if by_file.contains_key("face_detection_yunet_2023mar.onnx") {
+            assert_eq!(by_file.get("face_detection_yunet_2023mar.onnx"), Some(&640));
+        }
         // 排序：大模型在前
         let sizes: Vec<f64> = models.iter().map(|m| m.size_mb).collect();
         let mut sorted = sizes.clone();

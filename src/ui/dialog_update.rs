@@ -22,7 +22,8 @@ use crate::core::i18n::{tr, trf};
 const DIALOG_W: f32 = 440.0;
 
 /// 模态叠层：半透明遮罩 + 居中卡片。`dialog_open` 时才进 stack，无需空元素分支。
-pub fn modal(state: &UpdaterState) -> Element<'static, Message> {
+/// `win_w/win_h` 为逻辑像素：小窗时卡片按可用宽收缩、内容超高时滚动。
+pub fn modal(state: &UpdaterState, win_w: f32, win_h: f32) -> Element<'static, Message> {
     let card: Element<'static, Message> = match &state.status {
         UpdateStatus::Checking => checking_view(),
         UpdateStatus::UpToDate => up_to_date_view(),
@@ -38,10 +39,16 @@ pub fn modal(state: &UpdaterState) -> Element<'static, Message> {
         }
     };
 
-    let card = container(card)
-        .width(Length::Fixed(DIALOG_W))
-        .padding(pad_all(CARD_PAD))
-        .style(dialog_card);
+    let card = container(
+        scrollable(card)
+            .width(Length::Fill)
+            .direction(Direction::Vertical(Scrollbar::new().width(3).scroller_width(3)))
+            .style(scrollbar_style),
+    )
+    .max_height(crate::ui::responsive::overlay_max_height(win_h))
+    .width(Length::Fixed(crate::ui::responsive::overlay_width(win_w, DIALOG_W)))
+    .padding(pad_all(CARD_PAD))
+    .style(dialog_card);
 
     // iced 0.14 Stack 布局：覆盖层子项固定在 (0,0)、不自动居中——
     // 卡片必须包一层 Fill×Fill + center 的容器才能在遮罩上居中。

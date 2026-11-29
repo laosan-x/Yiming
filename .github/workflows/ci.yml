@@ -23,7 +23,7 @@ jobs:
         run: cargo check --all-targets
 
       - name: cargo clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       # 测试资产（models/u2netp.onnx 4.4MB + ort-libs/onnxruntime.dll 16MB）已入库
       # （.gitignore 白名单），checkout 即得，不再联网下载。

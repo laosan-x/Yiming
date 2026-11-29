@@ -37,7 +37,9 @@ fn sink() -> &'static Option<Mutex<File>> {
             return None;
         }
         let path = dir.join("app.log");
-        // 滚动：超过 1MB 改名为 .old（覆盖旧的 .old），下次写入重建新文件
+        // 滚动：超过 1MB 改名为 .old（覆盖旧的 .old），下次启动重建新文件。
+        // 注：句柄打开期间改名不影响本次写入，滚动在下次启动时生效——
+        // 日志量低（本次会话远不到 1MB），这是简单且无 inode 陷阱的方案。
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > MAX_LOG_BYTES {
                 let old = dir.join("app.log.old");
@@ -83,6 +85,9 @@ fn write(level: &str, msg: &str) {
         let line = format!("[{}] [{level}] {msg}\n", unix_secs());
         if let Ok(mut f) = file.lock() {
             let _ = f.write_all(line.as_bytes());
+            // 每条 flush：日志量低（单会话通常 <1MB），但保证崩溃/强杀前
+            // 最后现场不丢——报障价值最高的就是这几行。
+            let _ = f.flush();
         }
     }
 }

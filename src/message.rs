@@ -45,6 +45,9 @@ pub enum Message {
     WinResized(f32, f32),
     /// 窗口 DPI 缩放系数变化（跨屏拖动 / 系统缩放调整；仅同步状态，布局仍用逻辑像素）
     ScaleChanged(f32),
+    /// 显示器逻辑尺寸查询回传，用于窗口重居中。
+    /// Some((窗口宽, 窗口高, 显示器逻辑尺寸))；查询失败为 None。
+    MonitorSizeFetched(Option<(f32, f32, iced::Size)>),
     /// 自绘标题栏（无系统 decorations 后的窗口控制）
     Titlebar(TitlebarMessage),
     /// 启动时解析主窗口 Id（window::oldest）

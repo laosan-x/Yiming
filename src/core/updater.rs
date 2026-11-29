@@ -287,15 +287,45 @@ pub async fn check() -> Result<CheckOutcome, UpdaterError> {
     .map_err(|e| UpdaterError::Network(trf("后台任务异常：{}", &[&e.to_string()])))?
 }
 
-/// 清单资产校验：镜像源是第三方代理，内容可被篡改；没有 SHA-256 就等于
-/// 放行任意可执行文件。只要清单提供了镜像源，摘要就是硬性前置条件。
+/// 清单资产校验：安装包是要落盘执行的 .exe，任何来源（含 GitHub 主源）
+/// 都可能被 CDN 缓存污染或中间人替换。SHA-256 是无条件硬性前置——
+/// 单源可缺省的旧逻辑等于给「清单被篡改 → 下发任意 exe」开绿灯。
+///
+/// 例外：`COCOLE_UPDATE_URL` 为本地 mock 联调入口，调试用清单常省略摘要，
+/// 此时仍走宽松路径（与 manifest_urls 的调试语义保持一致）。
 fn validate_asset(asset: &PlatformAsset) -> Result<(), UpdaterError> {
-    if !asset.mirror_urls.is_empty() && asset.sha256.is_none() {
+    let dev_mock = std::env::var("COCOLE_UPDATE_URL").map(|v| !v.is_empty()).unwrap_or(false);
+    if asset.sha256.is_none() && !dev_mock {
         return Err(UpdaterError::Parse(
             tr("更新清单缺少 SHA-256 校验值，已拒绝下载").to_string(),
         ));
     }
+    // scheme 白名单：只许 http/https。挡住 file:// 等协议被诱导读取本地文件，
+    // 以及空 URL / 协议相对 URL 等畸形串。host 不硬编码——镜像域名会增减，
+    // 且下载包已有 SHA 强校验兜底，硬编码白名单反而增加发版维护负担。
+    let mut urls = vec![asset.url.as_str()];
+    urls.extend(asset.mirror_urls.iter().map(|s| s.as_str()));
+    if !urls.iter().all(|u| is_http_url(u)) {
+        return Err(UpdaterError::Parse(
+            tr("更新清单含非法下载地址，已拒绝").to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// URL 必须是 http(s) 且带非空 host（挡住 file:// / ftp:// / 空串 / "//evil"）。
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    // host 段（到 / 或 ? 或 # 为止）必须非空
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
 }
 
 fn check_blocking(url: &str) -> Result<CheckOutcome, UpdaterError> {
@@ -304,7 +334,8 @@ fn check_blocking(url: &str) -> Result<CheckOutcome, UpdaterError> {
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(code, _) => UpdaterError::Network(format!("HTTP {code}")),
-            ureq::Error::Transport(t) => UpdaterError::Network(t.to_string()),
+            // 脱敏：清单 URL 虽无 token，但完整错误串冗长且会暴露内网代理地址。
+            ureq::Error::Transport(t) => UpdaterError::Network(crate::core::nn::short_net_err(&t.to_string())),
         })?;
 
     let manifest: UpdateManifest = serde_json::from_reader(resp.into_reader())
@@ -428,9 +459,11 @@ fn download_blocking(
     cancel: &AtomicBool,
     tx: &tokio::sync::mpsc::UnboundedSender<DownloadEvent>,
 ) {
-    // 纵深防御：即使 ReleaseInfo 由别的路径构造，也不能出现
-    // 「多源下载 + 无摘要」的组合（check_blocking 已在入口拒收）。
-    if urls.len() > 1 && sha256.is_none() {
+    // 纵深防御：即使 ReleaseInfo 由别的路径构造，也不能出现「无摘要」组合
+    // （validate_asset 已在入口拒收；这里挡住绕过入口的调用方）。
+    // COCOLE_UPDATE_URL 本地 mock 联调时放宽，与 validate_asset 保持一致。
+    let dev_mock = std::env::var("COCOLE_UPDATE_URL").map(|v| !v.is_empty()).unwrap_or(false);
+    if sha256.is_none() && !dev_mock {
         let _ = tx.send(DownloadEvent::Failed(
             tr("更新清单缺少 SHA-256 校验值，已拒绝下载").to_string(),
         ));
@@ -482,7 +515,9 @@ fn download_one(
     let resp = match download_agent().get(url).call() {
         Ok(r) => r,
         Err(e) => {
-            return OneOutcome::Error(trf("连接失败：{}", &[&e.to_string()]));
+            // 脱敏：ureq 错误串可能含带 auth_key 的完整 URL，直接进 toast 会泄露 token。
+            // 与模型下载共用同一套短串逻辑，只保留原因 + os error 编号。
+            return OneOutcome::Error(trf("连接失败：{}", &[&crate::core::nn::short_net_err(&e.to_string())]));
         }
     };
     let total = resp
@@ -527,7 +562,7 @@ fn download_one(
                 }
             }
             Err(e) => {
-                return OneOutcome::Error(trf("网络中断：{}", &[&e.to_string()]));
+                return OneOutcome::Error(trf("网络中断：{}", &[&crate::core::nn::short_net_err(&e.to_string())]));
             }
         }
     }
@@ -661,14 +696,16 @@ mod tests {
         assert!(installer_dest("0.4.5").is_some());
     }
 
-    /// 回归：有镜像源却没摘要时必须拒收（第三方代理不能被静默信任）
+    /// 回归：任何来源都必须有摘要（单源也不能缺，否则清单被篡改可下发任意 exe）。
+    /// 测试进程若设了 COCOLE_UPDATE_URL（本地联调）则放宽，与生产逻辑一致。
     #[test]
     fn mirror_without_sha256_is_rejected() {
+        let dev_mock = std::env::var("COCOLE_UPDATE_URL").map(|v| !v.is_empty()).unwrap_or(false);
         let with_mirror: PlatformAsset = serde_json::from_str(
             r#"{"url":"https://example.com/a.exe","mirror_urls":["https://mirror.example.com/a.exe"]}"#,
         )
         .unwrap();
-        assert!(validate_asset(&with_mirror).is_err());
+        assert_eq!(validate_asset(&with_mirror).is_err(), !dev_mock);
 
         let with_hash: PlatformAsset = serde_json::from_str(
             r#"{"url":"https://example.com/a.exe","mirror_urls":["https://mirror.example.com/a.exe"],"sha256":"deadbeef"}"#,
@@ -678,7 +715,25 @@ mod tests {
 
         let no_mirror: PlatformAsset =
             serde_json::from_str(r#"{"url":"https://example.com/a.exe"}"#).unwrap();
-        assert!(validate_asset(&no_mirror).is_ok());
+        assert_eq!(validate_asset(&no_mirror).is_err(), !dev_mock);
+    }
+
+    /// 回归：下载 URL 只许 http(s) 且带 host，挡住 file:// / ftp:// / 空串。
+    #[test]
+    fn asset_url_scheme_whitelist() {
+        assert!(is_http_url("https://github.com/a.exe"));
+        assert!(is_http_url("http://127.0.0.1:8080/a.exe"));
+        assert!(is_http_url("HTTPS://EXAMPLE.COM/A.EXE"));
+        assert!(!is_http_url("file:///C:/secret.txt"));
+        assert!(!is_http_url("ftp://example.com/a.exe"));
+        assert!(!is_http_url("//example.com/a.exe"));
+        assert!(!is_http_url(""));
+        // 带 hash 的非法 scheme 资产必须被拒（摘要齐全也不放行）
+        let bad: PlatformAsset = serde_json::from_str(
+            r#"{"url":"file:///C:/secret.txt","sha256":"deadbeef"}"#,
+        )
+        .unwrap();
+        assert!(validate_asset(&bad).is_err());
     }
 
     #[test]
