@@ -1186,7 +1186,7 @@ fn compute_eroded(
     if erode > 0 && render_mode != RenderMode::Original {
         let (w, h) = (fg.width() as usize, fg.height() as usize);
         let e = (((erode as f32) * px_scale).round() as usize).max(1);
-        let mask: Vec<u8> = fg.as_raw().chunks_exact(4).map(|p| p[3]).collect();
+        let mask: Vec<u8> = fg.as_raw().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
         let eroded = erode_mask(&mask, w, h, e);
         imgcore::apply_mask(fg, &eroded)
     } else {
@@ -1415,7 +1415,7 @@ fn run_batch_one(
 
     // 边缘收缩（与 compute_eroded 同语义）
     let fg = if erode > 0 && render_mode != RenderMode::Original {
-        let mask: Vec<u8> = fg.as_raw().chunks_exact(4).map(|p| p[3]).collect();
+        let mask: Vec<u8> = fg.as_raw().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
         let eroded = erode_mask(&mask, w, h, erode as usize);
         imgcore::apply_mask(&fg, &eroded)
     } else {

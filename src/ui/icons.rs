@@ -658,7 +658,8 @@ fn rasterize(icon: &ParsedIcon, phys: u32, color: [u8; 3]) -> Option<Vec<u8>> {
     // tiny-skia 产出预乘 alpha，iced 的 Handle 需要直通 alpha → 反预乘
     let data = pm.data();
     let mut out = Vec::with_capacity(data.len());
-    for px in data.chunks_exact(4) {
+    let (pxs, _rest) = data.as_chunks::<4>();
+    for px in pxs {
         let a = px[3] as u16;
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -755,9 +756,9 @@ mod tests {
         let parsed = parse_icon_svg(svg_for("home")).unwrap();
         let bytes = rasterize(&parsed, 48, [255, 0, 0]).expect("光栅化失败");
         assert_eq!(bytes.len(), 48 * 48 * 4);
-        let opaque = bytes.chunks_exact(4).filter(|px| px[3] == 255).count();
+        let opaque = bytes.as_chunks::<4>().0.iter().filter(|px| px[3] == 255).count();
         assert!(opaque > 30, "home 图标应有可见实心笔迹，实际全不透明像素 {opaque}");
-        for px in bytes.chunks_exact(4) {
+        for px in bytes.as_chunks::<4>().0 {
             // 直通 alpha 的不变量：透明像素全零（实心通道不受 alpha 钳制，
             // 如半透明红色 (255,0,0,128) 的 R > A 是合法的）
             if px[3] == 0 {
